@@ -7,6 +7,7 @@
 import glob, os, re, sys, traceback, zipfile, datetime, unicodedata
 from collections import Counter, defaultdict
 import openpyxl, docx  # pdfplumber 는 필요할 때만 지연 import (브라우저에서는 <pdf>.txt 사이드카 사용)
+import logging; logging.getLogger("pdfminer").setLevel(logging.ERROR)  # 영수증 pdf 폰트 경고 억제
 
 FAILS = []
 FINDINGS = []          # dict(target, sev, rule, code, item, msg)  — 코드별·자료별 목록과 심각도 요약의 원천
@@ -895,7 +896,8 @@ def main():
     roots = [a for a in args if os.path.exists(a)]
     if not roots:
         print("[SKIP] 검사할 폴더/파일이 없음"); print("CHECK COMPLETE"); return
-    inv = discover(roots, force)
+    global INV
+    inv = discover(roots, force); INV = inv
     print_inventory(inv)
     T = lambda k, tg: [x for x in inv[k] if x.get("target") == tg]
     # ---------------- 감사원 제출 (A 규칙)
@@ -963,6 +965,114 @@ def main():
     print_findings()
     print(f"\n총 FAIL {len(FAILS)}건 / 지적 {len(FINDINGS)}건")
     print("CHECK COMPLETE")
+
+
+# ---------------------------------------------------------------- AI 심층 검토용 (브라우저/CLI 공용)
+INV = None  # 마지막 discover 결과 (브라우저에서 run_all 뒤 ai_context 가 재사용)
+
+
+def run_all(roots, force=None):
+    """main() 을 실행해 텍스트를 잡고, HTML·제출처·지적 목록을 함께 돌려준다 (브라우저용)."""
+    import io, contextlib, json
+    global INV
+    FAILS.clear(); FINDINGS.clear()
+    sys.argv = ["check.py"] + list(roots) + (["--target", force] if force else [])
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        try:
+            main()
+        except Exception as e:
+            print(f"[SKIP] 치명적 예외: {e}"); traceback.print_exc(file=sys.stdout); print("CHECK COMPLETE")
+    text = buf.getvalue()
+    return json.dumps(dict(text=text, html=to_html(text, "기계 검산 결과"), targets=(INV or {}).get("targets", []),
+                           must=len([f for f in FINDINGS if f["sev"] <= 2]), findings=FINDINGS), ensure_ascii=False)
+
+
+def _xlsx_text(path, sheets=None):
+    """시트 셀을 좌표=값 으로 덤프 (AI 가 셀 좌표를 인용할 수 있게). extract.py 와 같은 형식."""
+    wb = openpyxl.load_workbook(path, data_only=True); out_ = []
+    for ws in wb.worksheets:
+        if sheets and ws.title not in sheets:
+            continue
+        out_.append(f"=== SHEET: {ws.title} ===")
+        for row in ws.iter_rows():
+            vals = [(c.coordinate, c.value) for c in row if c.value not in (None, "")]
+            if vals:
+                out_.append(" | ".join(f"{k}={v}" for k, v in vals))
+    return "\n".join(out_)
+
+
+def ai_context(target, max_chars=260000):
+    """제출처별로 AI 에 넘길 자료 텍스트 + 기계 검사 지적(JSON). run_all/main 뒤에 호출."""
+    import json
+    inv = INV
+    if not inv:
+        return "(먼저 기계 검사를 실행하세요)"
+    parts, seen = [], set()
+    def add(label, path, text):
+        if path in seen: return
+        seen.add(path); parts.append(f"\n===== {label}: {NFC(os.path.basename(path))} =====\n{text}")
+    T = lambda k: [x for x in inv[k] if x.get("target") == target]
+    try:
+        if target == "감사원":
+            for p in T("actual") + T("current_budget"):
+                add("예결산안/예산안 xlsx", p["path"], _xlsx_text(p["path"]))
+            for b in T("bank"):
+                add("통장거래내역 xlsx", b["path"], _xlsx_text(b["path"]))
+            for x in T("bank_pdf"):
+                add("거래명세조회서 pdf", x["path"], "\n".join(pdf_pages(x["path"])))
+            for k, lab in (("evidence", "지출내역증빙자료 docx"), ("receipt_conf", "상품수령확인서 docx"), ("checklist", "체크리스트 docx")):
+                for x in sorted(T(k), key=lambda x: x["file"]):
+                    add(lab, x["path"], docx_text(x["path"]))
+            imgs = [NFC(os.path.relpath(f, os.path.commonpath(inv["receipt_img"]) if len(inv["receipt_img"]) > 1 else os.path.dirname(f))) for f in inv["receipt_img"]]
+            parts.append("\n===== 영수증 파일 목록 (이미지, 내용 미판독) =====\n" + "\n".join(sorted(imgs + [NFC(os.path.basename(f)) for f in inv["receipt_file"]])))
+        else:
+            latest = lambda xs: sorted(xs, key=lambda x: ver_no(x["file"]))[-1:]
+            for p in latest(T("actual")) + latest([q for q in T("budget") if q in inv["next_budget"]]) + [q for q in T("budget") if q in inv["current_budget"]]:
+                add("결산/예산안 xlsx", p["path"], _xlsx_text(p["path"], sheets={p["name"]}))
+            for k, lab in (("plan", "사업계획서 docx"), ("report", "사업보고서 docx"), ("review_req", "심의요구 docx")):
+                for x in latest(inv[k]):
+                    add(lab, x["path"], docx_text(x["path"]))
+    except Exception as e:
+        parts.append(f"\n[자료 텍스트 생성 중 오류: {e}]")
+    ctx = "".join(parts)
+    if len(ctx) > max_chars:
+        ctx = ctx[:max_chars] + "\n\n[…길이 제한으로 잘림. 뒷부분 파일은 기계 검사 결과로만 판단…]"
+    fj = json.dumps([f for f in FINDINGS if f["target"] in (target, "교차", "공통")], ensure_ascii=False)
+    return f"===== 기계 검사 지적 (JSON, sev 1=필수 2=감점 3=권고) =====\n{fj}\n\n===== 제출 자료 텍스트 =====\n{ctx}"
+
+
+def ai_prompt(target, rules_text, date=None):
+    """제출처별 시스템 프롬프트 — 출력은 사무국장에게 바로 보낼 수 있는 수정요청서 형식."""
+    date = date or str(datetime.date.today())
+    if target == "감사원":
+        who, doc, section3 = "총학생회 감사원의 회계감사", "감사원 제출 자료(예산안·회계감사자료·지출내역증빙자료·거래명세조회서·상품수령확인서·체크리스트·영수증)", \
+            "## 3. 코드별·자료별 수정 목록 — `## 코드(401, 601, 6AA …)` 아래 `### 자료N` 마다 `- 고칠 것 한 줄 [규칙ID]`. 통장 행에 대응 블록이 없으면 `### (신규 필요)`. 예결산안·통장거래내역·상품수령확인서·체크리스트도 같은 형식으로."
+    else:
+        who, doc, section3 = "학부 총학생회 중앙운영위원회의 예산·결산 심의", "총학 제출 자료(결산·예산안·사업계획서·사업보고서·심의요구)", \
+            "## 3. 문서별 수정 목록 — `## 결산` `## 예산안` `## 사업계획서` `## 사업보고서` 아래 `### 시트!셀 / 사업명 / 섹션` 마다 `- 고칠 것 한 줄 [규칙ID]`."
+    return f"""당신은 KAIST 기계공학과 학생회의 회계서류 검토관이다. {who} 관점에서 {doc}를 아래 규칙 문서의 모든 규칙에 하나씩 대조해, 사무국장이 그대로 작업할 수 있는 수정요청서를 쓴다.
+
+# 출력 형식 (마크다운, 한국어, 이 순서 그대로)
+# {target} 제출 자료 수정요청서 ({date})
+- 수신: 기계공학과 학생회 사무국장 / 발신: 학생회장 (AI 검토 결과를 회장이 확인) / 대상 파일 목록 / 판정 기준 요약 / **한 줄 결론**(지금 상태로 내면 어떻게 되는지)
+## 0. 작업 순서 — 번호 매긴 6~10단계. 사실 확인이 먼저 필요한 질문 → 큰 금액·반려 직결 수정 → 서식 정비 → 패키징 순.
+## 1. 요약 — 표: 제출 불가/반려 직결 N · 감점·수정요구 N · 권고 N · 확인불가 N
+## 2-1. 심각도 1: 제출 전 반드시 수정 / ## 2-2. 심각도 2: 감점·수정요구 / ## 2-3. 심각도 3: 권고
+   각 지적: - **[규칙ID] 제목** — 위치: 파일 / 시트!셀 또는 코드 자료N — 사실 — 근거(규칙 요지) — 수정안
+{section3}
+## 4. 사무국장이 확인해 줘야 할 것 — 텍스트로 판단 못 한 것과 확인 방법 (번호 목록)
+## 부록. 규칙별 판정표 — 위반·확인불가 규칙만 (ID | 판정 | 한 줄)
+
+# 원칙
+- 규칙 ID 없는 지적은 만들지 않는다. 규칙에 없으면 [관행] 으로 표기.
+- 숫자는 반드시 셀 좌표·행 번호·블록 번호와 함께. 입력의 "기계 검사 지적(JSON)"은 이미 검증된 사실이므로 전부 반영하되, 자료 텍스트에서 원인을 특정해 수정안을 구체화한다(예: 금액 합 불일치 → 어느 블록이 빠졌는지).
+- 추측 금지. 자료 텍스트에 없으면 확인불가로 둔다. 영수증 사진은 파일 목록만 보이므로 내용은 확인 요청으로 넘긴다.
+- 요일은 실제 달력으로 계산한다. 같은 지적이 여러 블록에 반복되면 블록마다 한 줄씩 쓴다(묶지 않는다).
+- 이름은 그대로 쓰되 학번은 쓰지 않는다.
+
+===== 규칙 문서 =====
+{rules_text}"""
 
 
 def to_html(text, title):
