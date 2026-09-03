@@ -1,14 +1,21 @@
 #!/usr/bin/env python3
 """학생회 회계 서류 기계 검산.
-사용: python3 tools/check.py "<감사원 제출 폴더>" [--budget-h2 "<총학 하반기 예산안 폴더>"]
-열 위치는 헤더 텍스트('코드', '통장거래일' 등)로 찾고, 예산안 서식의 재원/분류/사업명 열은 코드 열 기준 상대 위치를 쓴다.
+사용: python3 tools/check.py <폴더 또는 파일>... [--html 결과.html]
+파일 역할은 이름이 아니라 내용으로 판별한다(시트 헤더, docx 첫 줄, pdf 줄 패턴). 폴더 구조·파일명이 달라도 같은 결과.
+출력: 인식된 파일 표 → 검사별 [OK]/[FAIL]/[SKIP] → 코드별·자료별 수정 목록 → 심각도 요약 → CHECK COMPLETE
 """
-import glob, os, re, sys, traceback
-from collections import Counter
-import openpyxl, docx  # pdfplumber 는 parse_pdf 에서 지연 import (브라우저/Pyodide 에서는 <pdf>.txt 사이드카 사용)
+import glob, os, re, sys, traceback, zipfile, datetime, unicodedata
+from collections import Counter, defaultdict
+import openpyxl, docx  # pdfplumber 는 필요할 때만 지연 import (브라우저에서는 <pdf>.txt 사이드카 사용)
 
 FAILS = []
-FUNDS = ["학생회비", "본회계", "자치"]  # 소계 등장 순서 = 재원 순서
+FINDINGS = []          # dict(sev, rule, code, item, msg)  — 코드별·자료별 목록과 심각도 요약의 원천
+FUNDS = ["학생회비", "본회계", "자치"]
+WEEKDAY = "월화수목금토일"
+FORMS = {"공금카드결제", "계좌이체", "개인카드", "사비집행", "기타"}
+PDF_LINE = re.compile(r"(\d{4})\.(\d{2})\.(\d{2}) \d{2}:\d{2}:\d{2} ")
+SEV_NAME = {1: "제출 불가·필수 수정", 2: "감점 위험", 3: "권고"}
+NFC = lambda s: unicodedata.normalize("NFC", s)  # macOS 파일명(NFD) 대비
 
 
 def out(tag, msg):
@@ -18,6 +25,13 @@ def out(tag, msg):
         FAILS.append(msg)
 
 
+def note(sev, rule, code, item, msg):
+    """코드별·자료별 수정 목록에 들어갈 개별 지적. sev 1=필수 2=감점 3=권고."""
+    FINDINGS.append(dict(sev=sev, rule=rule, code=code, item=item, msg=msg))
+    return f"{code} {item}: {msg} [{rule}]" if item else f"{code}: {msg} [{rule}]"
+
+
+# ---------------------------------------------------------------- 공통 파서
 def num(v):
     """셀 값을 숫자로, 아니면 None ('-' 포함)."""
     if isinstance(v, (int, float)):
@@ -53,28 +67,31 @@ def find_header(ws, *texts, rows=15):
     return None
 
 
-def parse_budget(wsv, wsf):
-    """예산안/예결산안 서식 시트 → dict(items, subs, totals, blocks, hdr, cc). 서식 아니면 None."""
+def parse_budget(wsv, wsf, path=""):
+    """예산안/예결산안 서식 시트 → dict(items, subs, totals, blocks, hdr, cc, basis_col). 서식 아니면 None."""
     h = find_header(wsv, "코드")
     if not h:
         return None
     hr, cc = h[0], h[1]["코드"]
-    if cc < 6:  # 재원(장)~코드 사이 5열이 있어야 예산안 서식
+    if cc < 6:
         return None
     hdr = [wsv.cell(hr, cc + 1).value, wsv.cell(hr, cc + 2).value]
-    p = dict(items=[], subs=[], totals={}, blocks={}, hdr=hdr, cc=cc, name=wsv.title)
-    kind, fund, last_e, block = None, 0, "", None
-    for r in range(1, wsv.max_row + 1):  # '수 입'/'지 출' 구간 표시가 헤더 위에 있을 수 있어 1행부터
-        B, D, E, F, G = (wsv.cell(r, c).value for c in (cc - 5, cc - 3, cc - 2, cc - 1, cc))
+    basis = next((c for c in range(cc + 3, min(cc + 8, wsv.max_column) + 1) if isinstance(wsv.cell(hr, c).value, str) and "근거" in wsv.cell(hr, c).value), None)
+    p = dict(items=[], subs=[], totals={}, blocks={}, hdr=hdr, cc=cc, name=wsv.title, file=os.path.basename(path), path=path, basis_col=basis)
+    p["is_actual"] = any(isinstance(x, str) and "결산" in x for x in hdr[1:2])
+    kind, fund, last_e, block, first = None, 0, "", None, True
+    for r in range(1, wsv.max_row + 1):
+        B, C, D, E, F, G = (wsv.cell(r, c).value for c in (cc - 5, cc - 4, cc - 3, cc - 2, cc - 1, cc))
         vals = [num(wsv.cell(r, cc + 1).value), num(wsv.cell(r, cc + 2).value)]
-        isf = [isinstance(wsf.cell(r, cc + 1).value, str) and wsf.cell(r, cc + 1).value.startswith("=")]
+        isf = isinstance(wsf.cell(r, cc + 1).value, str) and str(wsf.cell(r, cc + 1).value).startswith("=")
         if isinstance(B, str) and B.replace(" ", "") in ("수입", "지출"):
-            kind, fund = B.replace(" ", ""), 0
+            kind, fund, first = B.replace(" ", ""), 0, True
         elif isinstance(B, str) and "총계" in B:
-            p["totals"][B[:2]] = dict(row=r, vals=vals, formula=isf[0])
+            p["totals"][B[:2]] = dict(row=r, vals=vals, formula=isf)
         elif isinstance(D, str) and D.endswith("소계"):
-            p["subs"].append(dict(row=r, kind=D[:2], fund=fund, vals=vals, formula=isf[0]))
+            p["subs"].append(dict(row=r, kind=D[:2], fund=fund, vals=vals, formula=isf))
             fund += 1
+            first = True
         elif isinstance(G, str) and G.strip() in ["총계"] + FUNDS and isinstance(wsv.cell(r, cc + 1).value, str):
             block = G.strip()
             p["blocks"][block] = {}
@@ -84,7 +101,11 @@ def parse_budget(wsv, wsf):
             if E:
                 last_e = str(E).strip()
             name = last_e + (f"/{F}" if F and kind == "지출" else "")
-            p["items"].append(dict(row=r, code=code_of(G), name=name, kind=kind, fund=fund, vals=vals))
+            ratio = wsv.cell(r, cc + 3).value
+            p["items"].append(dict(row=r, code=code_of(G), name=name, kind=kind, fund=fund, vals=vals, first=first,
+                                   fund_cell=B, cls_cell=C, remark=wsv.cell(r, cc + 4).value if p["is_actual"] else None,
+                                   ratio=ratio, basis=wsv.cell(r, basis).value if basis else None))
+            first = False
     return p
 
 
@@ -93,106 +114,31 @@ def cell(p, r, i):
     return f"{p['name']}!{openpyxl.utils.get_column_letter(p['cc'] + 1 + i)}{r}"
 
 
-def check_sums(path):
-    """검사1: 소계/총계/하단 요약 블록을 항목 행 합으로 재계산. 파싱된 시트 dict 반환."""
-    wbv, wbf = openpyxl.load_workbook(path, data_only=True), openpyxl.load_workbook(path)
-    parsed = {}
-    for ws in wbv:
-        p = parse_budget(ws, wbf[ws.title])
-        if not p or not p["items"]:
-            continue
-        parsed[ws.title] = p
-        bad, n = [], 0
-
-        def cmp(r, i, got, exp, desc, formula=False):
-            nonlocal n
-            n += 1
-            if abs((got or 0) - exp) > 0.5:
-                bad.append(f"{cell(p, r, i)} 셀={got if got is not None else '-'} 재계산={exp:,.0f} ({desc}{', 수식' if formula else ''})")
-
-        for s in p["subs"]:
-            for i in range(2):
-                exp = sum(it["vals"][i] or 0 for it in p["items"] if it["kind"] == s["kind"] and it["fund"] == s["fund"])
-                cmp(s["row"], i, s["vals"][i], exp, f"{s['kind']} 소계 #{s['fund']+1} 항목합", s["formula"])
-        for k, t in p["totals"].items():
-            for i in range(2):
-                cmp(t["row"], i, t["vals"][i], sum(s["vals"][i] or 0 for s in p["subs"] if s["kind"] == k), f"{k} 총계=소계합", t["formula"])
-        for label, b in p["blocks"].items():
-            for k in ("수입", "지출"):
-                if k not in b:
-                    continue
-                src = p["totals"].get(k) if label == "총계" else next((s for s in p["subs"] if s["kind"] == k and s["fund"] == FUNDS.index(label)), None)
-                for i in range(2):
-                    if src:
-                        cmp(b[k]["row"], i, b[k]["vals"][i], src["vals"][i] or 0, f"{label} {k}")
-            if all(k in b for k in ("수입", "지출", "잔액")):
-                for i in range(2):
-                    cmp(b["잔액"]["row"], i, b["잔액"]["vals"][i], (b["수입"]["vals"][i] or 0) - (b["지출"]["vals"][i] or 0), f"{label} 잔액=수입-지출")
-        tag = "FAIL" if bad else "OK"
-        out(tag, f"합계 검산 {os.path.basename(path)} / {ws.title}: {n}개 셀 중 {len(bad)}개 불일치 (열: {p['hdr']})")
-        for b in bad:
-            print("       " + b)
-    if not parsed:
-        out("SKIP", f"{os.path.basename(path)}: '코드' 헤더를 가진 서식 시트 없음")
-    return parsed
-
-
-def check_budget_vs_actual(bud, act):
-    """검사2: 예산안 항목(당해 예산) vs 예결산안(예산/결산) 대응, 예산 없는 지출, 집행률 100% 초과."""
-    bitems = {}
-    for p in bud.values():  # 추경 시트가 있으면 뒤에 와서 덮어씀
-        for it in p["items"]:
-            bitems[it["code"]] = it
-    aitems = {it["code"]: it for it in act["items"]}
-    bad = []
-    for c, it in bitems.items():
-        if c not in aitems:
-            bad.append(f"예산안 코드 {c} ({it['name']}) 이 예결산안에 없음")
-        elif abs((it["vals"][1] or 0) - (aitems[c]["vals"][0] or 0)) > 0.5:
-            bad.append(f"코드 {c} 예산 불일치: 예산안 {cell(bud[list(bud)[0]], it['row'], 1)}={it['vals'][1]} vs 예결산안 {cell(act, aitems[c]['row'], 0)}={aitems[c]['vals'][0]}")
-        elif it["name"] != aitems[c]["name"]:
-            bad.append(f"코드 {c} 명칭 다름: '{it['name']}' vs '{aitems[c]['name']}'")
-    for c, it in aitems.items():
-        if c not in bitems:
-            bad.append(f"예결산안 코드 {c} ({it['name']}) 이 예산안에 없음")
-    out("FAIL" if bad else "OK", f"예산안↔예결산안 항목 대응: 예산 {len(bitems)}개, 결산 {len(aitems)}개, 불일치 {len(bad)}건")
-    for b in bad:
-        print("       " + b)
-    over, nobud = [], []
-    for it in act["items"]:
-        if it["kind"] != "지출":
-            continue
-        b, a = it["vals"]
-        if not b and a:
-            nobud.append(f"{it['code']} {it['name']} 결산={a:,.0f} ({cell(act, it['row'], 1)})")
-        elif b and a and a > b:
-            over.append(f"{it['code']} {it['name']} {a/b*100:.1f}% (예산 {b:,.0f} → 결산 {a:,.0f}, {cell(act, it['row'], 1)})")
-    out("FAIL" if nobud else "OK", f"예산 없는 지출 항목 {len(nobud)}건" + ("".join("\n       " + x for x in nobud)))
-    out("FAIL" if over else "OK", f"집행률 100% 초과 지출 항목 {len(over)}건" + "".join("\n       " + x for x in over))
-
-
 def parse_bank(ws):
-    """통장거래내역 시트 → 행 리스트 [dict(row, date(yyyymmdd), code, inc, exp, bal, desc)]."""
-    h = find_header(ws, "통장거래일", "수입", "지출", "잔액", "코드", "집행내용", "사업일")
+    """통장거래내역 시트 → 행 리스트 [dict(row, date, bizdate, code, form, inc, exp, bal, desc, receipt)]."""
+    h = find_header(ws, "통장거래일", "수입", "지출", "잔액", "코드", "집행내용")
     if not h:
         return None
     hr, col = h
+    opt = {k: next((c for c in range(1, ws.max_column + 1) if isinstance(ws.cell(hr, c).value, str) and ws.cell(hr, c).value.replace(" ", "").startswith(k)), None)
+           for k in ("사업일", "영수증", "거래형태", "결제")}
     rows = []
     for r in range(hr + 1, ws.max_row + 1):
-        d = ws.cell(r, col["통장거래일"]).value or ws.cell(r, col["사업일"]).value
+        d = ws.cell(r, col["통장거래일"]).value or (ws.cell(r, opt["사업일"]).value if opt["사업일"] else None)
         if d is None:
             continue
-        d = str(int(d)) if num(d) is not None else re.sub(r"\D", "", str(d))[:8]
-        rows.append(dict(row=r, date=d, code=code_of(ws.cell(r, col["코드"]).value), inc=num(ws.cell(r, col["수입"]).value) or 0,
-                         exp=num(ws.cell(r, col["지출"]).value) or 0, bal=num(ws.cell(r, col["잔액"]).value), desc=ws.cell(r, col["집행내용"]).value))
+        norm = lambda v: str(int(v)) if num(v) is not None else re.sub(r"\D", "", str(v))[:8]
+        bd = ws.cell(r, opt["사업일"]).value if opt["사업일"] else None
+        rows.append(dict(row=r, date=norm(d), bizdate=norm(bd) if bd is not None else None, code=code_of(ws.cell(r, col["코드"]).value),
+                         inc=num(ws.cell(r, col["수입"]).value) or 0, exp=num(ws.cell(r, col["지출"]).value) or 0,
+                         bal=num(ws.cell(r, col["잔액"]).value), desc=ws.cell(r, col["집행내용"]).value,
+                         form=(ws.cell(r, opt["거래형태"] or opt["결제"]).value if (opt["거래형태"] or opt["결제"]) else None),
+                         receipt=(str(ws.cell(r, opt["영수증"]).value).strip().upper() if opt["영수증"] and ws.cell(r, opt["영수증"]).value is not None else None)))
     return rows
 
 
-PDF_LINE = re.compile(r"(\d{4})\.(\d{2})\.(\d{2}) \d{2}:\d{2}:\d{2} ")
-
-
 def pdf_row(line):
-    """'날짜 시각 적요 이름 출금 입금 잔액 메모 거래점' 한 줄 → dict 또는 None. 이름에 숫자가 섞여도 마지막 숫자 3개를 금액으로 본다."""
+    """'날짜 시각 적요 이름 출금 입금 잔액 …' 한 줄 → dict 또는 None."""
     m = PDF_LINE.match(line)
     tok = line.split()
     nums = [i for i, t in enumerate(tok) if re.fullmatch(r"[\d,]+", t)]
@@ -202,17 +148,19 @@ def pdf_row(line):
     return dict(date=m[1] + m[2] + m[3], desc=" ".join(tok[2:nums[-3]]), exp=g(nums[-3]), inc=g(nums[-2]), bal=g(nums[-1]))
 
 
-def parse_pdf(path):
-    """거래명세조회서 pdf → (거래 리스트 [dict(date, desc, exp, inc, bal)], 은행 명시 총입금/총출금).
-    <path>.txt 사이드카가 있으면(브라우저에서 pdf.js 로 추출) 그것을 읽고, 없으면 pdfplumber 로 직접 읽는다."""
-    txs, tot = [], {}
+def pdf_pages(path, limit=None):
+    """pdf → 페이지 텍스트 리스트. <path>.txt 사이드카가 있으면 그것을 쓴다."""
     if os.path.exists(path + ".txt"):
-        pages = [open(path + ".txt", encoding="utf-8").read()]
-    else:
-        import pdfplumber
-        with pdfplumber.open(path) as pdf:
-            pages = [pg.extract_text() or "" for pg in pdf.pages]
-    for t in pages:
+        return [open(path + ".txt", encoding="utf-8").read()]
+    import pdfplumber
+    with pdfplumber.open(path) as pdf:
+        return [pg.extract_text() or "" for pg in (pdf.pages[:limit] if limit else pdf.pages)]
+
+
+def parse_pdf(path):
+    """거래명세조회서 pdf → (거래 리스트, 은행 명시 총입금/총출금)."""
+    txs, tot = [], {}
+    for t in pdf_pages(path):
         m = re.search(r"총 입금금액\s+([\d,]+)원\s+총 출금금액\s+([\d,]+)원", t)
         if m:
             tot = dict(inc=int(m[1].replace(",", "")), exp=int(m[2].replace(",", "")))
@@ -220,48 +168,16 @@ def parse_pdf(path):
     return txs, tot
 
 
-def check_bank(bank, pdf_path, act):
-    """검사3: 통장거래내역 시트 vs pdf (날짜, 방향, 금액) 다중집합 대조 + 잔액 정합."""
-    txs, tot = parse_pdf(pdf_path)
-    if not txs:
-        return out("SKIP", "pdf 에서 거래 행을 파싱하지 못함")
-    carry = [it["code"] for it in act["items"] if "이월금" in it["name"]]
-    key = lambda d, inc, exp: (d, "입금", inc) if inc else (d, "출금", exp)
-    xk = Counter(key(r["date"], r["inc"], r["exp"]) for r in bank if r["code"] not in carry)
-    pk = Counter(key(t["date"], t["inc"], t["exp"]) for t in txs)
-    matched = sum((xk & pk).values())
-    only_x, only_p = xk - pk, pk - xk
-    out("OK" if not only_x and not only_p else "FAIL",
-        f"통장시트 {sum(xk.values())}건(이월 {len(bank)-sum(xk.values())}건 제외) vs pdf {len(txs)}건: 매칭 {matched}건 ({matched/len(txs)*100:.1f}%), 시트만 {sum(only_x.values())}건, pdf만 {sum(only_p.values())}건")
-    for k, n in sorted(only_x.items()):
-        rows = [f"{r['row']}행 {r['desc']}" for r in bank if key(r["date"], r["inc"], r["exp"]) == k][:n]
-        print(f"       시트만: {k[0]} {k[1]} {k[2]:,.0f} x{n} ← {rows}")
-    for k, n in sorted(only_p.items()):
-        descs = [t["desc"] for t in txs if key(t["date"], t["inc"], t["exp"]) == k][:n]
-        print(f"       pdf만 : {k[0]} {k[1]} {k[2]:,.0f} x{n} ← {descs}")
-    # 잔액
-    p_open = txs[0]["bal"] - txs[0]["inc"] + txs[0]["exp"]
-    x_open = sum(r["inc"] for r in bank if r["code"] in carry)
-    x_close = bank[-1]["bal"]
-    out("OK" if abs(p_open - x_open) < 0.5 else "FAIL", f"기초잔액: pdf 역산 {p_open:,} vs 시트 이월금 행 합 {x_open:,.0f} (코드 {carry})")
-    out("OK" if abs(txs[-1]["bal"] - (x_close or 0)) < 0.5 else "FAIL", f"기말잔액: pdf {txs[-1]['bal']:,} vs 시트 마지막 잔액 {x_close:,.0f} ({bank[-1]['row']}행)")
-    xi, xe = sum(r["inc"] for r in bank if r["code"] not in carry), sum(r["exp"] for r in bank)
-    pi, pe = sum(t["inc"] for t in txs), sum(t["exp"] for t in txs)
-    out("OK" if xi == pi and xe == pe else "FAIL", f"pdf 거래행 합 입금 {pi:,}/출금 {pe:,} vs 시트(이월 제외) 입금 {xi:,.0f}/출금 {xe:,.0f}")
-    if tot and (tot["inc"] != pi or tot["exp"] != pe):
-        print(f"       참고: 은행 명시 총입금 {tot['inc']:,}/총출금 {tot['exp']:,} 는 거래행 합과 {pi-tot['inc']:,}/{pe-tot['exp']:,} 차이 (취소 거래 제외 등)")
-    bad = [f"{r['row']}행 잔액={r['bal']} 재계산={prev+r['inc']-r['exp']}" for prev, r in zip([0] + [r["bal"] or 0 for r in bank], bank) if abs((r["bal"] or 0) - (prev + r["inc"] - r["exp"])) > 0.5]
-    out("FAIL" if bad else "OK", f"시트 잔액 누계 재계산 불일치 {len(bad)}건" + "".join("\n       " + b for b in bad[:20]))
-
-
 def docx_text(path):
     """docx 문단+표를 문서 순서대로. 콘텐츠컨트롤(w:sdt) 안에 중첩된 표도 잡는다."""
     d = docx.Document(path)
-    def T(el): return "".join(n.text or "" for n in el.iter() if n.tag.endswith("}t"))
+    T = lambda el: "".join(n.text or "" for n in el.iter() if n.tag.endswith("}t"))
+
     def in_tbl(el):
         a = el.getparent()
         while a is not None:
-            if a.tag.endswith("}tbl"): return True
+            if a.tag.endswith("}tbl"):
+                return True
             a = a.getparent()
         return False
     out_ = []
@@ -269,7 +185,8 @@ def docx_text(path):
         tag = el.tag.split("}")[-1]
         if tag == "p" and not in_tbl(el):
             s = T(el)
-            if s.strip(): out_.append(s)
+            if s.strip():
+                out_.append(s)
         elif tag == "tbl" and not in_tbl(el):
             for row in el.iter():
                 if row.tag.endswith("}tr"):
@@ -277,15 +194,13 @@ def docx_text(path):
     return "\n".join(out_)
 
 
-WEEKDAY = "월화수목금토일"
-FORMS = {"공금카드결제", "계좌이체", "개인카드", "사비집행", "기타"}
-
-
 def docx_blocks(path):
-    """지출내역증빙자료 docx → 자료 블록 리스트 [dict(n, form, date, wd, amt, purpose, transit, checks)]."""
-    import datetime
+    """지출내역증빙자료 docx → 자료 블록 리스트 [dict(n, form, date, wd, real_wd, amt, purpose, transit, checks, images)]."""
     txt = docx_text(path)
     parts = txt.split("지출 내역 요약")[1:]
+    with zipfile.ZipFile(path) as z:
+        xml = z.read("word/document.xml").decode("utf8", "ignore")
+    xparts = xml.split("지출 내역 요약")[1:]
     blocks = []
     for i, part in enumerate(parts, 1):
         g = lambda k: (re.search(k + r"\s*:\s*([^|\n]*)", part) or [None, ""])[1].strip()
@@ -293,7 +208,8 @@ def docx_blocks(path):
         date = wd = real = None
         if m:
             try:
-                dt = datetime.date(int(m[1]), int(m[2]), int(m[3])); date = dt.strftime("%Y%m%d"); real = WEEKDAY[dt.weekday()]
+                dt = datetime.date(int(m[1]), int(m[2]), int(m[3]))
+                date, real = dt.strftime("%Y%m%d"), WEEKDAY[dt.weekday()]
             except ValueError:
                 date = "INVALID"
             wd = m[4]
@@ -301,192 +217,493 @@ def docx_blocks(path):
         chk = re.search(r"개별 증빙 자료 여부[^\n]*", part)
         checks = re.findall(r"☑\s*([^☐☑\n|]+)", chk.group()) if chk else None
         transit = "예" if re.search(r"☑\s*예", part.split("개별 증빙")[0]) else "아니요"
+        images = xparts[i - 1].count("<w:drawing>") if i - 1 < len(xparts) else 0
         blocks.append(dict(n=i, form=g("거래형태"), date=date, wd=wd, real_wd=real, amt=amt, purpose=g("거래 내용 목적"), transit=transit,
-                           checks=[c.strip() for c in checks] if checks is not None else None))
+                           checks=[c.strip() for c in checks] if checks is not None else None, images=images))
     return blocks
 
 
-def check_docx_items(folder, act, bank):
-    """검사4b: 자료 블록별 요일·거래형태·체크박스·목적 + 통장거래내역(코드·금액) 전수 대조."""
-    d = os.path.join(folder, "지출내역증빙자료")
-    if not os.path.isdir(d):
-        return out("SKIP", "지출내역증빙자료 폴더 없음")
-    bad, total = [], 0
-    bank = bank or []
-    for f in sorted(glob.glob(os.path.join(d, "*.docx"))):
-        name = os.path.basename(f)
-        if name.startswith("~"):
-            continue
-        code = name.split("_")[0]
-        blocks = docx_blocks(f)
-        total += len(blocks)
-        rows = [r for r in bank if r["code"] == code and r["exp"]]
-        used = set()
-        for b in blocks:
-            tag = f"{code} 자료{b['n']}"
-            if b["date"] is None: bad.append(f"{tag}: 사업일 없음/파싱 실패")
-            elif b["date"] == "INVALID": bad.append(f"{tag}: 존재하지 않는 날짜")
-            elif not b["wd"]: bad.append(f"{tag}: 요일 미표기 (실제 {b['real_wd']})")
-            elif b["wd"] != b["real_wd"]: bad.append(f"{tag}: 요일 오기 ({b['wd']}) → 실제 ({b['real_wd']}) [A-54]")
-            if b["form"] not in FORMS: bad.append(f"{tag}: 거래형태 '{b['form']}' 은 선택지 밖 [A-55]")
-            if b["checks"] is None: bad.append(f"{tag}: '개별 증빙 자료 여부' 표 없음")
-            elif not b["checks"]: bad.append(f"{tag}: 증빙 체크박스 전부 미표시 [A-56]")
-            elif b["form"] == "공금카드결제" and not any("카드매출전표" in c for c in b["checks"]): bad.append(f"{tag}: 공금카드결제인데 카드매출전표 미체크 [A-57]")
-            elif b["form"] == "사비집행" and not any("이체명세서" in c for c in b["checks"]): bad.append(f"{tag}: 사비집행인데 이체명세서 미체크 [A-56]")
-            if len(b["purpose"]) < 6: bad.append(f"{tag}: 거래 내용 목적이 너무 짧음 '{b['purpose']}' [A-59]")
-            if re.search(r"택시|버스|교통|주유|톨게이트|KTX|SRT", b["purpose"]) and b["transit"] != "예": bad.append(f"{tag}: 교통비로 보이는데 교통비 해당 '아니요' [A-60]")
-            hit = next((r for r in rows if r["row"] not in used and b["amt"] is not None and abs(r["exp"] - b["amt"]) < 0.5), None)
-            if hit:
-                used.add(hit["row"])
-                if re.search(r"환급|이체|사비|개인", str(hit["desc"] or "")) and b["form"] != "사비집행":
-                    bad.append(f"{tag}: 통장 {hit['row']}행 '{hit['desc']}' 는 환급/이체 성격인데 거래형태 '{b['form']}' [A-55]")
-            elif rows:
-                bad.append(f"{tag}: 금액 {b['amt']:,.0f} 인 통장 {code} 출금 행 없음" if b["amt"] is not None else f"{tag}: 거래금액 파싱 실패")
-        for r in rows:
-            if r["row"] not in used:
-                bad.append(f"{code}: 통장 {r['row']}행 {r['date']} '{r['desc']}' {r['exp']:,.0f} 에 대응하는 자료 블록 없음 [A-25/A-26]")
-    out("FAIL" if bad else "OK", f"자료 블록 {total}개 검사: 문제 {len(bad)}건" + "".join("\n       " + b for b in bad))
+# ---------------------------------------------------------------- 파일 탐색 (내용 기반)
+CODE_RE = re.compile(r"^(\d{3}|\d[A-Z]{2})_")
 
 
-def check_docx(folder, act):
-    """검사4: 지출 항목 코드별 지출내역증빙자료 docx 존재 + 거래금액 합 vs 결산."""
-    d = os.path.join(folder, "지출내역증빙자료")
-    if not os.path.isdir(d):
-        return out("SKIP", "지출내역증빙자료 폴더 없음")
-    files = {os.path.basename(f).split("_")[0]: f for f in glob.glob(os.path.join(d, "*.docx")) if not os.path.basename(f).startswith("~")}
+def discover(roots):
+    """폴더/파일 목록 → 역할별 사전. 이름이 아니라 내용으로 판별한다."""
+    inv = dict(actual=[], budget=[], bank=[], bank_pdf=[], evidence=[], receipt_conf=[], checklist=[], plan=[], report=[],
+               receipt_file=[], receipt_img=[], zips=[], other=[], errors=[])
+    files = []
+    for r in roots:
+        if os.path.isfile(r):
+            files.append(r)
+        else:
+            files += [os.path.join(d, f) for d, _, fs in os.walk(r) for f in fs]
+    files = sorted(f for f in files if not os.path.basename(f).startswith((".", "~$")) and not f.endswith(".pdf.txt"))
+    for f in files:
+        ext = os.path.splitext(f)[1].lower()
+        base = NFC(os.path.basename(f))
+        try:
+            if ext == ".xlsx":
+                wbv, wbf = openpyxl.load_workbook(f, data_only=True), openpyxl.load_workbook(f)
+                got = False
+                for ws in wbv:
+                    p = parse_budget(ws, wbf[ws.title], f)
+                    if p and p["items"]:
+                        inv["actual" if p["is_actual"] else "budget"].append(p)
+                        got = True
+                    elif find_header(ws, "통장거래일", "잔액"):
+                        rows = parse_bank(ws)
+                        if rows:
+                            inv["bank"].append(dict(file=base, path=f, sheet=ws.title, rows=rows))
+                            got = True
+                if not got:
+                    inv["other"].append(f)
+            elif ext == ".docx":
+                full = docx_text(f); head = full[:300]
+                if "Check List" in head or "제출서류" in head.split("\n")[0]:
+                    inv["checklist"].append(dict(file=base, path=f))
+                elif "지출 내역 요약" in full or head.lstrip().startswith("지출내역증빙자료"):
+                    m = CODE_RE.match(base)
+                    code = m[1] if m else (re.search(r"코드\s*:\s*(\S+)", full) or [None, "?"])[1]
+                    inv["evidence"].append(dict(file=base, path=f, code=code))
+                elif "상품수령확인서" in head or "상품확인서" in head:
+                    inv["receipt_conf"].append(dict(file=base, path=f, code=(CODE_RE.match(base) or [None, "?"])[1]))
+                elif "사업계획서" in head:
+                    inv["plan"].append(dict(file=base, path=f))
+                elif "사업보고서" in head:
+                    inv["report"].append(dict(file=base, path=f))
+                else:
+                    inv["other"].append(f)
+            elif ext == ".pdf":
+                t = "\n".join(pdf_pages(f, limit=2))
+                if len(PDF_LINE.findall(t)) >= 5:
+                    inv["bank_pdf"].append(dict(file=base, path=f))
+                else:
+                    inv["receipt_file"].append(f)
+            elif ext in (".heic", ".jpg", ".jpeg", ".png"):
+                inv["receipt_img"].append(f)
+            elif ext == ".zip":
+                with zipfile.ZipFile(f) as z:
+                    inv["zips"].append(dict(file=base, path=f, names=z.namelist()))
+            else:
+                inv["other"].append(f)
+        except Exception as e:
+            inv["errors"].append(f"{base}: {type(e).__name__} {e}")
+    # 예산안 역할 배정: 예결산안 코드와 가장 많이 겹치는 예산안 = 당기, 나머지 = 차기(하반기)
+    act = inv["actual"][0] if inv["actual"] else None
+    if act:
+        amap = {it["code"]: it["vals"][0] for it in act["items"]}  # 예결산안의 '예산' 열
+        for p in inv["budget"]:
+            hit = sum(1 for it in p["items"] if it["code"] in amap and abs((amap[it["code"]] or 0) - (it["vals"][1] or 0)) < 0.5)
+            p["overlap"] = hit / max(1, len(p["items"]))
+        inv["budget"].sort(key=lambda p: -p["overlap"])
+    inv["current_budget"] = [p for p in inv["budget"] if p.get("overlap", 1) >= 0.5]
+    inv["next_budget"] = [p for p in inv["budget"] if p.get("overlap", 1) < 0.5]
+    return inv
+
+
+def print_inventory(inv):
+    print("=== 0. 인식된 파일 (내용 기준) ===")
+    lab = dict(actual="예결산안(결산)", current_budget="당기 예산안", next_budget="차기 예산안", bank="통장거래내역 시트", bank_pdf="거래명세조회서 pdf",
+               evidence="지출내역증빙자료 docx", receipt_conf="상품수령확인서 docx", checklist="체크리스트 docx", plan="사업계획서", report="사업보고서", zips="zip")
+    for k, l in lab.items():
+        v = inv.get(k, [])
+        if v:
+            names = [f"{x['file']}{' / ' + x['name'] if 'name' in x else ''}{' / ' + x['sheet'] if 'sheet' in x else ''}{' (' + x['code'] + ')' if 'code' in x else ''}" for x in v]
+            print(f"  {l:<14} {len(v):>3}개  " + "; ".join(names[:6]) + (" …" if len(names) > 6 else ""))
+    print(f"  {'영수증 파일':<14} {len(inv['receipt_file']) + len(inv['receipt_img']):>3}개  (pdf {len(inv['receipt_file'])}, 이미지 {len(inv['receipt_img'])})")
+    if inv["other"]:
+        print(f"  {'미인식':<14} {len(inv['other']):>3}개  " + "; ".join(os.path.basename(x) for x in inv["other"][:8]))
+    for e in inv["errors"]:
+        print(f"  [읽기 실패] {e}")
+    missing = [l for k, l in [("actual", "예결산안(2_회계감사자료)"), ("bank", "통장거래내역 시트"), ("bank_pdf", "거래명세조회서 pdf"), ("evidence", "지출내역증빙자료 docx")] if not inv[k]]
+    if missing:
+        out("SKIP", "다음 자료가 없어 관련 검사를 건너뜀: " + ", ".join(missing))
+
+
+# ---------------------------------------------------------------- 검사
+def check_sums(p):
+    """검사1: 소계/총계/하단 요약 블록을 항목 행 합으로 재계산."""
+    bad, n = [], 0
+
+    def cmp(r, i, got, exp, desc, formula=False):
+        nonlocal n
+        n += 1
+        if abs((got or 0) - exp) > 0.5:
+            bad.append(f"{cell(p, r, i)} 셀={got if got is not None else '-'} 재계산={exp:,.0f} ({desc}{', 수식' if formula else ''})")
+    for s in p["subs"]:
+        for i in range(2):
+            items = [it for it in p["items"] if it["kind"] == s["kind"] and it["fund"] == s["fund"]]
+            exp = sum(it["vals"][i] or 0 for it in items)
+            cmp(s["row"], i, s["vals"][i], exp, f"{s['kind']} 소계 #{s['fund']+1} 항목합", s["formula"])
+            if abs((s["vals"][i] or 0) - exp) > 0.5 and any(not it["code"].isdigit() for it in items):
+                txt = [it["code"] for it in items if not it["code"].isdigit()]
+                bad.append(f"  ↳ 원인 추정: 문자 코드 {txt} 가 숫자 범위 SUMIF 에서 제외됨 → 범위를 행 전체 SUM 으로 [A-15][B-43]")
+    for k, t in p["totals"].items():
+        for i in range(2):
+            cmp(t["row"], i, t["vals"][i], sum(s["vals"][i] or 0 for s in p["subs"] if s["kind"] == k), f"{k} 총계=소계합", t["formula"])
+    for label, b in p["blocks"].items():
+        for k in ("수입", "지출"):
+            if k in b:
+                src = p["totals"].get(k) if label == "총계" else next((s for s in p["subs"] if s["kind"] == k and s["fund"] == FUNDS.index(label)), None)
+                if src:
+                    for i in range(2):
+                        cmp(b[k]["row"], i, b[k]["vals"][i], src["vals"][i] or 0, f"{label} {k}")
+        if all(k in b for k in ("수입", "지출", "잔액")):
+            for i in range(2):
+                cmp(b["잔액"]["row"], i, b["잔액"]["vals"][i], (b["수입"]["vals"][i] or 0) - (b["지출"]["vals"][i] or 0), f"{label} 잔액=수입-지출")
+    out("FAIL" if bad else "OK", f"합계 검산 {p['file']} / {p['name']}: {n}개 셀 중 {len([b for b in bad if not b.startswith('  ↳')])}개 불일치 (열: {p['hdr']})")
+    for b in bad:
+        print("       " + b)
+    if bad:
+        note(1, "A-15", "예결산안" if p["is_actual"] else "예산안", p["name"], f"소계·총계 수식 불일치 {len([b for b in bad if not b.startswith('  ↳')])}개 셀 ({p['file']})")
+
+
+def check_form_cells(p):
+    """검사1b: 재원(장)·분류(관) 칸 공란(A-62/B-37), 비율 서식, 결산 비고 필수(B-36)."""
     bad = []
-    codes = set()
+    for it in p["items"]:
+        if it["first"] and (it["fund_cell"] in (None, "") or it["cls_cell"] in (None, "")):
+            bad.append(note(1, "A-62", "예결산안" if p["is_actual"] else "예산안", f"{it['kind']} 코드 {it['code']} 행",
+                            f"재원(장)/분류(관) 칸 비어 있음 ({p['name']}!{openpyxl.utils.get_column_letter(p['cc']-5)}{it['row']}:{openpyxl.utils.get_column_letter(p['cc']-4)}{it['row']})"))
+        if p["is_actual"] and it["kind"] == "지출" and (it["vals"][1] or 0) and not (isinstance(it["remark"], str) and it["remark"].strip()):
+            bad.append(note(2, "B-36", "예결산안", f"코드 {it['code']}", f"지출 비고란 공란 (총학 결산 매뉴얼 2026-08-13 변경: 모든 지출 비고 필수) {cell(p, it['row'], 3)}"))
+        if p["is_actual"] and isinstance(it["ratio"], str) and it["ratio"].strip() not in ("-", "-%", "") and not re.fullmatch(r"-?\d+\.\d{2}%", it["ratio"].strip()):
+            bad.append(note(3, "B-11", "예결산안", f"코드 {it['code']}", f"비율 '{it['ratio']}' 가 소수점 두 자리 백분율 형식이 아님 {cell(p, it['row'], 2)}"))
+    out("FAIL" if bad else "OK", f"{p['file']} / {p['name']} 서식 칸 검사: 문제 {len(bad)}건" + "".join("\n       " + b for b in bad[:30]) + ("\n       …" if len(bad) > 30 else ""))
+
+
+def check_budget_vs_actual(buds, act):
+    """검사2: 예산안 항목(당해 예산) vs 예결산안(예산/결산) 대응, 예산 없는 지출, 집행률 범위."""
+    bitems = {}
+    for p in buds:
+        for it in p["items"]:
+            bitems[it["code"]] = (p, it)
+    aitems = {it["code"]: it for it in act["items"]}
+    bad = []
+    for c, (p, it) in bitems.items():
+        if c not in aitems:
+            bad.append(f"예산안 코드 {c} ({it['name']}) 이 예결산안에 없음 [A-14]")
+        elif abs((it["vals"][1] or 0) - (aitems[c]["vals"][0] or 0)) > 0.5:
+            bad.append(f"코드 {c} 예산 불일치: 예산안 {cell(p, it['row'], 1)}={it['vals'][1]} vs 예결산안 {cell(act, aitems[c]['row'], 0)}={aitems[c]['vals'][0]} [A-10][B-33]")
+        elif it["name"] != aitems[c]["name"]:
+            bad.append(f"코드 {c} 명칭 다름: '{it['name']}' vs '{aitems[c]['name']}' [B-71]")
+    for c, it in aitems.items():
+        if c not in bitems and c.isdigit():
+            bad.append(f"예결산안 코드 {c} ({it['name']}) 이 예산안에 없음 [A-10]")
+    out("FAIL" if bad else "OK", f"예산안↔예결산안 항목 대응: 예산 {len(bitems)}개, 결산 {len(aitems)}개, 불일치 {len(bad)}건" + "".join("\n       " + b for b in bad))
+    over, nobud, under = [], [], []
     for it in act["items"]:
         if it["kind"] != "지출":
             continue
-        codes.add(it["code"])
+        b, a = it["vals"]
+        if not b and a:
+            nobud.append(note(2, "B-41", "예결산안", f"코드 {it['code']}", f"예산 없는 지출 {a:,.0f} — 비고에 소명 필수, 코드는 AA 연번 규칙 확인 ({cell(act, it['row'], 1)})"))
+        elif b and a and a > b:
+            sev = 2 if a / b > 1.5 else 3
+            over.append(note(sev, "A-13", "예결산안", f"코드 {it['code']}", f"집행률 {a/b*100:.1f}% (예산 {b:,.0f} → 결산 {a:,.0f}) {'150% 초과 → 비고 소명 필수' if sev == 2 else ''} ({cell(act, it['row'], 1)})"))
+        elif b and (a or 0) < b * 0.5:
+            under.append(note(3, "B-39", "예결산안", f"코드 {it['code']}", f"집행률 {(a or 0)/b*100:.1f}% (50% 미만) → 비고 소명 ({cell(act, it['row'], 1)})"))
+    out("FAIL" if nobud else "OK", f"예산 없는 지출 항목 {len(nobud)}건" + "".join("\n       " + x for x in nobud))
+    out("FAIL" if over else "OK", f"집행률 100% 초과 지출 항목 {len(over)}건" + "".join("\n       " + x for x in over))
+    out("OK", f"집행률 50% 미만 지출 항목 {len(under)}건 (소명 권고)" + "".join("\n       " + x for x in under))
+
+
+def check_bank(bank, pdf_path, act):
+    """검사3: 통장거래내역 시트 vs pdf (날짜, 방향, 금액) 다중집합 대조 + 잔액 정합."""
+    txs, tot = parse_pdf(pdf_path)
+    if not txs:
+        return out("SKIP", "pdf 에서 거래 행을 파싱하지 못함")
+    carry = [it["code"] for it in act["items"] if "이월금" in it["name"]] if act else []
+    key = lambda d, inc, exp: (d, "입금", inc) if inc else (d, "출금", exp)
+    xk = Counter(key(r["date"], r["inc"], r["exp"]) for r in bank if r["code"] not in carry)
+    pk = Counter(key(t["date"], t["inc"], t["exp"]) for t in txs)
+    matched = sum((xk & pk).values())
+    only_x, only_p = xk - pk, pk - xk
+    out("OK" if not only_x and not only_p else "FAIL",
+        f"통장시트 {sum(xk.values())}건(이월 {len(bank)-sum(xk.values())}건 제외) vs pdf {len(txs)}건: 매칭 {matched}건 ({matched/len(txs)*100:.1f}%), 시트만 {sum(only_x.values())}건, pdf만 {sum(only_p.values())}건 [A-21]")
+    for k, n in sorted(only_x.items()):
+        rows = [f"{r['row']}행 {r['desc']}" for r in bank if key(r["date"], r["inc"], r["exp"]) == k][:n]
+        print(f"       시트만: {k[0]} {k[1]} {k[2]:,.0f} x{n} ← {rows}")
+        note(1, "A-21", "통장거래내역", f"{rows[0].split('행')[0]}행" if rows else "", f"거래명세조회서에 없는 거래 {k[0]} {k[1]} {k[2]:,.0f}")
+    for k, n in sorted(only_p.items()):
+        descs = [t["desc"] for t in txs if key(t["date"], t["inc"], t["exp"]) == k][:n]
+        print(f"       pdf만 : {k[0]} {k[1]} {k[2]:,.0f} x{n} ← {descs}")
+        note(1, "A-21", "통장거래내역", "", f"거래명세조회서에만 있는 거래 {k[0]} {k[1]} {k[2]:,.0f} {descs} — 시트에 추가")
+    p_open = txs[0]["bal"] - txs[0]["inc"] + txs[0]["exp"]
+    x_open = sum(r["inc"] for r in bank if r["code"] in carry)
+    x_close = bank[-1]["bal"]
+    out("OK" if abs(p_open - x_open) < 0.5 else "FAIL", f"기초잔액: pdf 역산 {p_open:,} vs 시트 이월금 행 합 {x_open:,.0f} (코드 {carry}) [A-23]")
+    out("OK" if abs(txs[-1]["bal"] - (x_close or 0)) < 0.5 else "FAIL", f"기말잔액: pdf {txs[-1]['bal']:,} vs 시트 마지막 잔액 {x_close:,.0f} ({bank[-1]['row']}행) [A-20]")
+    xi, xe = sum(r["inc"] for r in bank if r["code"] not in carry), sum(r["exp"] for r in bank)
+    pi, pe = sum(t["inc"] for t in txs), sum(t["exp"] for t in txs)
+    out("OK" if xi == pi and xe == pe else "FAIL", f"pdf 거래행 합 입금 {pi:,}/출금 {pe:,} vs 시트(이월 제외) 입금 {xi:,.0f}/출금 {xe:,.0f}")
+    if tot and (tot["inc"] != pi or tot["exp"] != pe):
+        print(f"       참고: 은행 명시 총입금 {tot['inc']:,}/총출금 {tot['exp']:,} 는 거래행 합과 {pi-tot['inc']:,}/{pe-tot['exp']:,} 차이 (취소 거래 제외 등)")
+    bad = [f"{r['row']}행 잔액={r['bal']} 재계산={prev+r['inc']-r['exp']}" for prev, r in zip([0] + [r["bal"] or 0 for r in bank], bank) if abs((r["bal"] or 0) - (prev + r["inc"] - r["exp"])) > 0.5]
+    out("FAIL" if bad else "OK", f"시트 잔액 누계 재계산 불일치 {len(bad)}건 [A-20]" + "".join("\n       " + b for b in bad[:20]))
+    nocode = [f"{r['row']}행 {r['date']} {r['desc']} {'출금 ' + format(r['exp'], ',.0f') if r['exp'] else '입금 ' + format(r['inc'], ',.0f')}" for r in bank if not r["code"]]
+    out("FAIL" if nocode else "OK", f"코드 없는 통장 행 {len(nocode)}건 [A-19]" + "".join("\n       " + b for b in nocode[:20]))
+
+
+def check_evidence(inv, act, bank):
+    """검사4: 코드별 증빙 docx 존재·금액합, 자료 블록별 요약·체크박스·첨부·통장 전수 대조."""
+    ev = defaultdict(list)
+    for e in inv["evidence"]:
+        ev[e["code"]].append(e)
+    codes = {it["code"]: it for it in act["items"] if it["kind"] == "지출"} if act else {}
+    bad = []
+    for c, it in codes.items():
         a = it["vals"][1] or 0
-        if it["code"] not in files:
-            if a:
-                bad.append(f"코드 {it['code']} ({it['name']}, 결산 {a:,.0f}) docx 없음")
-            continue
-        amts = [float(x.replace(",", "")) for x in re.findall(r"거래금액\s*:?\s*(?:KRW|₩)?\s*(-?[\d,]+)", docx_text(files[it["code"]]))]
-        if not amts:
-            bad.append(f"코드 {it['code']} docx 에서 '거래금액' 파싱 실패")
-        elif abs(sum(amts) - a) > 0.5:
-            bad.append(f"코드 {it['code']} docx 합 {sum(amts):,.0f} ({len(amts)}건) ≠ 결산 {a:,.0f} ({cell(act, it['row'], 1)})")
-    extra = [c for c in files if c not in codes]
-    if extra:
-        bad.append(f"시트에 없는 코드의 docx: {extra}")
-    out("FAIL" if bad else "OK", f"지출내역증빙자료 docx {len(files)}개 vs 지출 항목 {len(codes)}개: 문제 {len(bad)}건" + "".join("\n       " + b for b in bad))
+        if c not in ev and a:
+            bad.append(note(1, "A-25", c, "", f"지출내역증빙자료 docx 없음 (결산 {a:,.0f}, {cell(act, it['row'], 1)})"))
+    for c in ev:
+        if codes and c not in codes:
+            bad.append(note(2, "A-25", c, "", f"예결산안 지출 항목에 없는 코드의 docx: {[e['file'] for e in ev[c]]}"))
+    out("FAIL" if bad else "OK", f"증빙 docx {len(inv['evidence'])}개 vs 결산 지출 코드 {len(codes)}개: 문제 {len(bad)}건" + "".join("\n       " + b for b in bad))
+    # 블록 단위
+    bad, total = [], 0
+    rfiles = [NFC(os.path.basename(f)) for f in inv["receipt_file"] + inv["receipt_img"]]
+    slips = [f for f in rfiles if re.search(r"매출전표|거래명세표|승인전표", f)]
+    for c, es in sorted(ev.items()):
+        blocks = []
+        for e in es:
+            try:
+                blocks += docx_blocks(e["path"])
+            except Exception as ex:
+                bad.append(note(1, "A-05", c, "", f"docx 파싱 실패 {e['file']}: {ex}"))
+        total += len(blocks)
+        rows = [r for r in (bank or []) if r["code"] == c and r["exp"]]
+        used = set()
+        amt_sum = sum(b["amt"] or 0 for b in blocks)
+        if c in codes and blocks and abs(amt_sum - (codes[c]["vals"][1] or 0)) > 0.5:
+            bad.append(note(1, "A-26", c, "", f"docx 거래금액 합 {amt_sum:,.0f} ({len(blocks)}블록) ≠ 결산 {codes[c]['vals'][1] or 0:,.0f} ({cell(act, codes[c]['row'], 1)})"))
+        for b in blocks:
+            tag = f"자료{b['n']}"
+            if b["date"] is None:
+                bad.append(note(1, "A-26", c, tag, "사업일 없음/파싱 실패"))
+            elif b["date"] == "INVALID":
+                bad.append(note(1, "A-26", c, tag, "존재하지 않는 날짜"))
+            elif not b["wd"]:
+                bad.append(note(3, "A-54", c, tag, f"요일 미표기 → ({b['real_wd']}) 로 기재"))
+            elif b["wd"] != b["real_wd"]:
+                bad.append(note(3, "A-54", c, tag, f"요일 오기 ({b['wd']}) → 실제 ({b['real_wd']})"))
+            if b["form"] not in FORMS:
+                bad.append(note(2, "A-55", c, tag, f"거래형태 '{b['form']}' 은 선택지(공금카드결제/계좌이체/개인카드/사비집행/기타) 밖"))
+            if b["images"] == 0:
+                bad.append(note(1, "A-27", c, tag, "첨부 이미지 0장 — 영수증·전표 미첨부"))
+            if b["checks"] is None:
+                bad.append(note(1, "A-27", c, tag, "'개별 증빙 자료 여부' 표 없음"))
+            elif not b["checks"]:
+                bad.append(note(1, "A-56", c, tag, "증빙 체크박스 전부 미표시 → 실제 첨부한 것에 ☑"))
+            elif b["form"] == "공금카드결제" and not any("카드매출전표" in x for x in b["checks"]):
+                bad.append(note(2, "A-57", c, tag, "공금카드결제인데 카드매출전표 미체크(미첨부 의심)"))
+            elif b["form"] == "사비집행" and not any("이체명세서" in x for x in b["checks"]):
+                bad.append(note(2, "A-56", c, tag, "사비집행인데 이체명세서 미체크"))
+            if len(b["purpose"]) < 6:
+                bad.append(note(3, "A-59", c, tag, f"거래 내용 목적이 너무 짧음 '{b['purpose']}' → 품목·수량·용도"))
+            if re.search(r"택시|버스|교통|주유|톨게이트|KTX|SRT|기차", b["purpose"]) and b["transit"] != "예":
+                bad.append(note(2, "A-60", c, tag, "교통비로 보이는데 교통비 해당 '아니요' → 교통비 요약란 작성"))
+            hit = next((r for r in rows if r["row"] not in used and b["amt"] is not None and abs(r["exp"] - b["amt"]) < 0.5), None)
+            if hit:
+                used.add(hit["row"])
+                if hit["bizdate"] and b["date"] and hit["bizdate"] != b["date"]:
+                    bad.append(note(2, "A-26", c, tag, f"사업일 {b['date']} ≠ 통장 {hit['row']}행 사업일 {hit['bizdate']}"))
+                if re.search(r"환급|이체|사비|개인", str(hit["desc"] or "")) and b["form"] != "사비집행":
+                    bad.append(note(2, "A-55", c, tag, f"통장 {hit['row']}행 '{hit['desc']}' 는 환급/이체 성격인데 거래형태 '{b['form']}' → 사비집행"))
+                if hit["form"] and "개인" in str(hit["form"]) and b["form"] == "공금카드결제":
+                    bad.append(note(2, "A-55", c, tag, f"통장 {hit['row']}행 거래형태 '{hit['form']}' 인데 docx 는 공금카드결제"))
+            elif rows or bank:
+                bad.append(note(1, "A-25", c, tag, f"금액 {b['amt']:,.0f} 인 통장 {c} 출금 행 없음 — 공금 지출이 아니면 삭제, 맞으면 통장·결산 누락" if b["amt"] is not None else "거래금액 칸 공란"))
+        for r in rows:
+            if r["row"] not in used:
+                bad.append(note(1, "A-25", c, "", f"통장 {r['row']}행 {r['date']} '{r['desc']}' {r['exp']:,.0f} 에 대응하는 자료 블록 없음 → 블록 추가"))
+        card_blocks = [b for b in blocks if b["form"] == "공금카드결제"]
+        if card_blocks and not slips:
+            bad.append(note(2, "A-57", c, "", f"공금카드 블록 {len(card_blocks)}개인데 영수증 폴더에 '매출전표/거래명세표' 파일이 하나도 없음 → 카드사에서 재발급"))
+    out("FAIL" if bad else "OK", f"자료 블록 {total}개 검사: 문제 {len(bad)}건" + "".join("\n       " + b for b in bad))
 
 
-def check_receipts(folder, bank):
-    """검사5: 영수증 인벤토리 + 파일명 '_금액' 이체확인증을 통장시트 금액과 대조."""
-    d = os.path.join(folder, "영수증")
-    if not os.path.isdir(d):
-        return out("SKIP", "영수증 폴더 없음")
-    files = [os.path.join(r, f) for r, _, fs in os.walk(d) for f in fs if not f.startswith(".") and not f.lower().endswith(".txt")]
+def check_receipt_marks(bank, inv):
+    """검사5: 통장 영수증 O/X 표기 vs 영수증 파일(파일명 날짜·금액) 존재, 이체확인증 금액 대조, 파일 인벤토리."""
+    files = inv["receipt_file"] + inv["receipt_img"]
     ext = Counter(os.path.splitext(f)[1].upper() for f in files)
-    sub = Counter(os.path.relpath(f, d).split(os.sep)[0] if os.sep in os.path.relpath(f, d) else "(루트)" for f in files)
-    out("OK", f"영수증 {len(files)}개: 확장자 {dict(ext)} / 폴더별 {dict(sub)}")
+    sub = Counter(NFC(os.path.basename(os.path.dirname(f))) for f in files)
+    slips = [f for f in files if re.search(r"매출전표|거래명세표|승인전표", NFC(os.path.basename(f)))]
+    out("OK", f"영수증 파일 {len(files)}개: 확장자 {dict(ext)} / 폴더별 {dict(sub)} / 전표성 파일 {len(slips)}개")
     if ext.get(".HEIC"):
-        print(f"       경고: HEIC {ext['.HEIC']}개 — 감사원 열람용 JPG/PDF 변환 필요할 수 있음")
+        print(f"       경고: HEIC {ext['.HEIC']}개 — 감사원 열람용 JPG/PDF 변환 권장 [A-05]")
     bad, n = [], 0
     for f in files:
-        m = re.search(r"^(?!IMG)\S+?_(\d{3,})(?:_|$)", os.path.splitext(os.path.basename(f))[0])  # ponytail: IMG_1234 카메라 파일명 제외
+        m = re.search(r"^(?!IMG)\S+?_(\d{3,})(?:_|$)", NFC(os.path.splitext(os.path.basename(f))[0]))
         if not m:
             continue
         n += 1
         amt = int(m[1])
-        hit = [f"{r['row']}행 {'출금' if r['exp']==amt else '입금'}" for r in bank if r["exp"] == amt or r["inc"] == amt]
-        if not hit:
-            bad.append(f"{os.path.relpath(f, d)} 금액 {amt:,} 이 통장시트에 없음")
+        if not any(r["exp"] == amt or r["inc"] == amt for r in bank or []):
+            bad.append(note(2, "A-38", "영수증", os.path.basename(f), f"파일명 금액 {amt:,} 이 통장시트에 없음"))
     out("FAIL" if bad else "OK", f"파일명 금액 이체확인증 {n}개 중 통장시트 미대응 {len(bad)}개" + "".join("\n       " + b for b in bad))
+    if not bank or not any(r["receipt"] for r in bank):
+        return out("SKIP", "통장시트에 영수증 O/X 열이 없어 표기 대조 생략")
+    names = [NFC(os.path.basename(f)) for f in files]
+    bad = []
+    for r in bank:
+        if not r["exp"] or not r["code"]:
+            continue
+        mmdd = r["date"][4:8]
+        cand = [f for f in names if mmdd in f or format(int(r["exp"]), ",") in f or str(int(r["exp"])) in f]
+        if r["receipt"] == "X" and cand:
+            bad.append(note(3, "A-22", r["code"], f"통장 {r['row']}행", f"영수증 표기 X 인데 파일 후보 있음 {cand[:2]} → O 로 수정"))
+        if r["receipt"] not in ("O", "X", None):
+            bad.append(note(3, "A-22", r["code"], f"통장 {r['row']}행", f"영수증 표기 '{r['receipt']}' 는 O/X 가 아님"))
+    out("FAIL" if bad else "OK", f"통장 영수증 O/X 표기 대조: 문제 {len(bad)}건" + "".join("\n       " + b for b in bad))
 
 
-def check_checklist(folder):
-    """검사6: Check List docx 표에서 제출여부 비어 있는 항목."""
-    fs = glob.glob(os.path.join(folder, "6_*Check List.docx"))
-    if not fs:
-        return out("SKIP", "6_*Check List.docx 없음")
-    tbl = docx.Document(fs[0]).tables[0]
+def check_receipt_conf(inv):
+    """검사6: 상품수령확인서 — 수령인 서명 공란, 동일인 중복."""
+    if not inv["receipt_conf"]:
+        return out("SKIP", "상품수령확인서 docx 없음 (상품비 지출이 없으면 정상)")
+    bad = []
+    for rc in inv["receipt_conf"]:
+        d = docx.Document(rc["path"])
+        for t in d.tables:
+            hdr = [re.sub(r"\s+", "", c.text) for c in t.rows[0].cells]
+            if not any("서명" in h for h in hdr) or not any("성명" in h or "이름" in h for h in hdr):
+                continue
+            ci = next(i for i, h in enumerate(hdr) if "성명" in h or "이름" in h)
+            cs = next(i for i, h in enumerate(hdr) if "서명" in h)
+            names = [row.cells[ci].text.strip() for row in t.rows[1:] if row.cells[ci].text.strip()]
+            blank = [row.cells[ci].text.strip() for row in t.rows[1:] if row.cells[ci].text.strip() and not row.cells[cs].text.strip()]
+            if blank:
+                bad.append(note(1, "A-31", rc["code"], "상품수령확인서", f"수령인 서명 공란 {len(blank)}/{len(names)}명 → 자필 서명 후 pdf"))
+            dup = [k for k, v in Counter(names).items() if v > 1]
+            if dup:
+                bad.append(note(2, "A-31", rc["code"], "상품수령확인서", f"동일인 중복 {dup} → 실제 수령인 명단으로, 사실이면 비고에 사유"))
+        txt = docx_text(rc["path"])
+        if re.search(r"양식", rc["file"]):
+            bad.append(note(2, "A-63", rc["code"], "상품수령확인서", f"양식 파일 '{rc['file']}' 은 제출 zip 에서 제외"))
+    out("FAIL" if bad else "OK", f"상품수령확인서 {len(inv['receipt_conf'])}개: 문제 {len(bad)}건" + "".join("\n       " + b for b in bad))
+
+
+def check_checklist(inv):
+    """검사7: Check List 표에서 제출여부 비어 있는 항목."""
+    if not inv["checklist"]:
+        return out("SKIP", "체크리스트 docx 없음")
+    tbl = docx.Document(inv["checklist"][0]["path"]).tables[0]
     hdr = [c.text.strip() for c in tbl.rows[0].cells]
     try:
         ci, cj = next(i for i, h in enumerate(hdr) if "제출서류" in h), next(i for i, h in enumerate(hdr) if "제출여부" in h)
     except StopIteration:
         return out("SKIP", f"체크리스트 표 헤더 인식 실패: {hdr}")
     missing = [row.cells[ci].text.strip() for row in tbl.rows[1:] if row.cells[ci].text.strip() and not row.cells[cj].text.strip()]
+    if missing:
+        note(1, "A-03", "체크리스트", "", f"미체크 {len(missing)}건: {missing} → 전부 V 후 pdf 변환")
     out("FAIL" if missing else "OK", f"체크리스트 미체크 항목 {len(missing)}건: {missing}")
 
 
-def ver_no(path):
-    """파일명의 '-NNN' 버전 번호."""
-    m = re.search(r"-(\d{3})\)", os.path.basename(path))
+def check_package(inv, roots):
+    """검사8: 제출 패키지 — 6종 파일 존재(zip/pdf 여부), zip 내부 잡파일, docx 미변환."""
+    tops = [NFC(f) for r in roots for f in (os.listdir(r) if os.path.isdir(r) else [os.path.basename(r)])]
+    want = [("1_", ".xlsx", "예산안"), ("2_", ".xlsx", "회계감사자료"), ("3_", ".zip", "지출내역증빙자료"), ("4_", ".pdf", "거래명세조회서"), ("5_", ".zip", "상품수령확인서"), ("6_", ".pdf", "Check List")]
+    miss = [f"{p}…{lab}{ext}" for p, ext, lab in want if not any(t.startswith(p) and t.lower().endswith(ext) for t in tops)]
+    if miss:
+        note(1, "A-01", "제출 패키지", "", f"최종 제출 형식 파일 없음: {miss} (제출 직전 기준. 5_ 는 상품비 지출 없으면 비고 사유)")
+    out("FAIL" if miss else "OK", f"제출 6종 파일명·형식: 없음 {len(miss)}건 {miss} [A-01][A-02]")
+    bad = []
+    for z in inv["zips"]:
+        junk = [n for n in z["names"] if "__MACOSX" in n or n.split("/")[-1].startswith(".")]
+        dx = [n for n in z["names"] if n.lower().endswith((".docx", ".xlsx", ".hwp"))]
+        if junk:
+            bad.append(note(2, "A-28", "제출 패키지", z["file"], f"zip 안 잡파일 {len(junk)}개 (__MACOSX/._*) → 제거"))
+        if dx:
+            bad.append(note(1, "A-25", "제출 패키지", z["file"], f"zip 안에 pdf 아닌 문서 {dx[:3]} → pdf 로 변환"))
+    if inv["zips"]:
+        out("FAIL" if bad else "OK", f"zip {len(inv['zips'])}개 내부 검사: 문제 {len(bad)}건" + "".join("\n       " + b for b in bad))
+
+
+def ver_no(name):
+    m = re.search(r"-(\d{3})\)", name)
     return int(m[1]) if m else -1
 
 
-def check_h2(folder, act):
-    """검사7: 하반기 예산안 최신본 합계 검산 + 버전 diff + 사업계획서 사업명 대응 + 이월금 정합."""
-    xs = sorted([f for f in glob.glob(os.path.join(folder, "**", "*.xlsx"), recursive=True) if not os.path.basename(f).startswith("~")], key=ver_no)
-    if not xs:
-        return out("SKIP", "하반기 예산안 xlsx 없음")
-    latest = check_sums(xs[-1])
-    main = next((p for p in latest.values() if p["items"]), None)
-    if not main:
-        return out("SKIP", "하반기 예산안 항목 파싱 실패")
-    # 버전 diff (당해 연도 예산 열)
-    vers = {}
-    for x in xs:
-        wbv, wbf = openpyxl.load_workbook(x, data_only=True), openpyxl.load_workbook(x)
-        p = next((q for q in (parse_budget(ws, wbf[ws.title]) for ws in wbv) if q and q["items"]), None)
-        if p:
-            vers[ver_no(x)] = {it["code"]: it for it in p["items"]}
-    codes = sorted({c for v in vers.values() for c in v}, key=lambda c: (len(c), c))
-    diff = []
-    for c in codes:
-        vals = [vers[v][c]["vals"][1] if c in vers[v] else None for v in sorted(vers)]
-        if len({v for v in vals}) > 1:
-            name = next(vers[v][c]["name"] for v in sorted(vers) if c in vers[v])
-            diff.append(f"{c:<5} {name[:22]:<22} " + " | ".join(f"{v:>12,.0f}" if v is not None else f"{'(없음)':>12}" for v in vals))
-    print(f"[OK] 하반기 예산안 버전 diff (버전 {sorted(vers)}, 당해 연도 예산): 변경 {len(diff)}건")
-    for d in diff:
-        print("       " + d)
-    # 사업계획서 사업명 대응
-    ds = sorted([f for f in glob.glob(os.path.join(folder, "*.docx")) if not os.path.basename(f).startswith("~")], key=ver_no)
-    if ds:
-        txt = docx_text(ds[-1])
-        names = sorted({it["name"].split("/")[0] for it in main["items"] if it["kind"] == "지출"})
-        miss = [n for n in names if n not in txt]
-        out("FAIL" if miss else "OK", f"사업계획서 {os.path.basename(ds[-1])} 에 없는 예산안 사업명 {len(miss)}건: {miss}")
-        plan = [c.text.strip() for t in docx.Document(ds[-1]).tables for row in t.rows for c in row.cells[1:2] if c.text.strip() and c.text.strip() != "사업명" and re.match(r"[\d\s]+$", row.cells[0].text.strip())]
-        orphan = [x for x in plan if not any(n in x for n in names)]
-        out("FAIL" if orphan else "OK", f"사업계획서 사업명 표 {len(plan)}칸 중 예산안에 없는 것 {len(orphan)}건: {orphan}")
-    else:
-        out("SKIP", "사업계획서 docx 없음")
-    # 이월금: 상반기 결산 재원별 잔액 vs 하반기 이월금 항목
+def check_next_budget(inv, act):
+    """검사9: 차기(하반기) 예산안 — 합계, 버전 diff, 산출근거 재계산, 사업계획서 대응, 이월금 정합."""
+    nb = inv["next_budget"]
+    if not nb:
+        return out("SKIP", "차기(하반기) 예산안 없음")
+    nb = sorted(nb, key=lambda p: ver_no(p["file"]))
+    main = nb[-1]
+    check_sums(main)
+    check_form_cells(main)
+    vers = {ver_no(p["file"]) or i: {it["code"]: it for it in p["items"]} for i, p in enumerate(nb)}
+    if len(vers) > 1:
+        codes = sorted({c for v in vers.values() for c in v}, key=lambda c: (len(c), c))
+        diff = []
+        for c in codes:
+            vals = [vers[v][c]["vals"][1] if c in vers[v] else None for v in sorted(vers)]
+            if len(set(vals)) > 1:
+                name = next(vers[v][c]["name"] for v in sorted(vers) if c in vers[v])
+                diff.append(f"{c:<5} {name[:22]:<22} " + " | ".join(f"{v:>12,.0f}" if v is not None else f"{'(없음)':>12}" for v in vals))
+        print(f"[OK] 차기 예산안 버전 diff (버전 {sorted(vers)}): 변경 {len(diff)}건" + "".join("\n       " + d for d in diff))
+    # 산출근거 재계산
+    bad, n = [], 0
     for it in main["items"]:
-        if "이월금" in it["name"]:
-            fund = FUNDS[it["fund"]] if it["fund"] < 3 else "?"
-            b = act["blocks"].get(fund, {}).get("잔액")
-            if b:
-                out("OK" if abs((b["vals"][1] or 0) - (it["vals"][1] or 0)) < 0.5 else "FAIL",
-                    f"{fund} 이월금: 하반기 {cell(main, it['row'], 1)}={it['vals'][1]:,.0f} vs 상반기 결산 잔액 {cell(act, b['row'], 1)}={b['vals'][1]:,.0f}")
-            else:
-                out("SKIP", f"{it['name']} ({it['code']}): 상반기 결산에 '{fund}' 잔액 블록 없음")
+        if it["kind"] != "지출" or not isinstance(it["basis"], str):
+            continue
+        prods = re.findall(r"([\d,]+)\s*원?\s*[x×X\*]\s*([\d,]+)\s*(?:[가-힣]*\s*)?(?:[x×X\*]\s*([\d,]+))?", it["basis"])
+        if not prods:
+            if it["vals"][1] and not re.search(r"전년도|참조|동일|결산 금액", it["basis"]):
+                bad.append(note(3, "B-22", "차기 예산안", f"코드 {it['code']}", f"산출근거에 단가×수량 식이 없음: '{it['basis'][:40]}'"))
+            continue
+        n += 1
+        tot = sum(int(a.replace(",", "")) * int(b.replace(",", "")) * (int(c.replace(",", "")) if c else 1) for a, b, c in prods)
+        if abs(tot - (it["vals"][1] or 0)) > 0.5:
+            bad.append(note(3, "B-22", "차기 예산안", f"코드 {it['code']}", f"산출근거의 단가×수량 합 {tot:,} ≠ 예산 {it['vals'][1] or 0:,.0f} — 근거에 모든 품목을 식으로 ({cell(main, it['row'], 1)}) 근거: '{it['basis'][:60]}'"))
+        if re.search(r"전년도 결산과 동일|전년도와 동일", it["basis"]) and act:
+            pass
+    for it in main["items"]:
+        if it["kind"] == "수입" and isinstance(it["basis"], str) and re.search(r"전년도 결산과 동일|동일하게", it["basis"]) and it["vals"][0] is not None and it["vals"][1] is not None and abs(it["vals"][0] - it["vals"][1]) > 0.5:
+            bad.append(note(2, "B-22", "차기 예산안", f"코드 {it['code']}", f"근거는 '전년도와 동일' 인데 금액 {it['vals'][1]:,.0f} ≠ 전년도 {it['vals'][0]:,.0f} → 근거 문구 수정 ({cell(main, it['row'], 1)})"))
+    out("FAIL" if bad else "OK", f"차기 예산안 산출근거 재계산 {n}건 중 문제 {len(bad)}건" + "".join("\n       " + b for b in bad))
+    # 사업계획서
+    if inv["plan"]:
+        plan = sorted(inv["plan"], key=lambda p: ver_no(p["file"]))[-1]
+        txt = docx_text(plan["path"])
+        names = sorted({it["name"].split("/")[0] for it in main["items"] if it["kind"] == "지출"})
+        miss = [x for x in names if x not in txt]
+        if miss:
+            note(1, "B-71", "사업계획서", plan["file"], f"예산안 사업명이 계획서에 없음: {miss}")
+        out("FAIL" if miss else "OK", f"사업계획서 {plan['file']} 에 없는 예산안 사업명 {len(miss)}건: {miss} [B-24][B-71]")
+    else:
+        out("SKIP", "사업계획서 docx 없음 → 사업명 대응 생략")
+    # 이월금
+    if act:
+        for it in main["items"]:
+            if "이월금" in it["name"]:
+                fund = FUNDS[it["fund"]] if it["fund"] < 3 else "?"
+                b = act["blocks"].get(fund, {}).get("잔액")
+                if b:
+                    ok = abs((b["vals"][1] or 0) - (it["vals"][1] or 0)) < 0.5
+                    if not ok:
+                        note(1, "B-16", "차기 예산안", f"코드 {it['code']}", f"{fund} 이월금 {it['vals'][1]:,.0f} ≠ 직전 결산 잔액 {b['vals'][1]:,.0f}")
+                    out("OK" if ok else "FAIL", f"{fund} 이월금: 차기 {cell(main, it['row'], 1)}={it['vals'][1]:,.0f} vs 결산 잔액 {cell(act, b['row'], 1)}={b['vals'][1]:,.0f} [B-16][B-73]")
 
 
 def check_summary(act, bank):
-    """검사8: 상반기 결산 총계 요약 + 기초+수입-지출=기말 정합."""
+    """검사10: 결산 총계 요약 + 기초+수입-지출=기말 정합."""
     b = act["blocks"].get("총계")
     if not b or not all(k in b for k in ("수입", "지출", "잔액")):
         return out("SKIP", "예결산안 총계 블록 없음")
     inc, exp, bal = (b[k]["vals"][1] or 0 for k in ("수입", "지출", "잔액"))
     opening = sum(it["vals"][1] or 0 for it in act["items"] if "이월금" in it["name"])
     print(f"[OK] 결산 요약: 총수입 {inc:,.0f} ({cell(act, b['수입']['row'], 1)}, 이월 {opening:,.0f} 포함) / 총지출 {exp:,.0f} ({cell(act, b['지출']['row'], 1)}) / 기말잔액 {bal:,.0f} ({cell(act, b['잔액']['row'], 1)})")
-    calc = opening + (inc - opening) - exp
-    out("OK" if abs(calc - bal) < 0.5 else "FAIL", f"정합식 기초 {opening:,.0f} + 수입 {inc-opening:,.0f} - 지출 {exp:,.0f} = {calc:,.0f} vs 기말 {bal:,.0f}")
+    calc = inc - exp
+    out("OK" if abs(calc - bal) < 0.5 else "FAIL", f"정합식 수입 {inc:,.0f} - 지출 {exp:,.0f} = {calc:,.0f} vs 기말 {bal:,.0f} [B-43]")
     if bank and bank[-1]["bal"] is not None:
-        out("OK" if abs(bank[-1]["bal"] - bal) < 0.5 else "FAIL", f"기말잔액 vs 통장시트 마지막 잔액 {bank[-1]['bal']:,.0f} ({bank[-1]['row']}행)")
+        out("OK" if abs(bank[-1]["bal"] - bal) < 0.5 else "FAIL", f"기말잔액 vs 통장시트 마지막 잔액 {bank[-1]['bal']:,.0f} ({bank[-1]['row']}행) [A-20]")
 
 
+# ---------------------------------------------------------------- 실행·출력
 def run(title, fn, *a):
-    """개별 검사를 예외 격리 실행."""
     print(f"\n=== {title} ===")
     try:
         return fn(*a)
@@ -494,61 +711,108 @@ def run(title, fn, *a):
         out("SKIP", f"{title}: 예외 {type(e).__name__}: {e} @ {traceback.extract_tb(e.__traceback__)[-1].lineno}행")
 
 
+def print_findings():
+    """코드별·자료별 수정 목록 + 심각도 요약 (회장 지적 예시 형식)."""
+    print("\n=== 코드별·자료별 수정 목록 ===")
+    by = defaultdict(lambda: defaultdict(list))
+    for f in FINDINGS:
+        by[f["code"]][f["item"]].append(f)
+    order = lambda c: (0 if c in ("제출 패키지", "체크리스트") else 1 if c in ("예결산안", "예산안", "차기 예산안", "사업계획서", "통장거래내역", "영수증") else 2, c)
+    for code in sorted(by, key=order):
+        print(f"## {code}")
+        for item in sorted(by[code], key=lambda s: (0 if not s else 1, int(re.sub(r'\D', '', s) or 0) if s.startswith('자료') else 0, s)):
+            if item:
+                print(f"### {item}")
+            for f in sorted(by[code][item], key=lambda f: f["sev"]):
+                print(f"- {f['msg']} [{f['rule']}]{' ★필수' if f['sev'] == 1 else ''}")
+    cnt = Counter(f["sev"] for f in FINDINGS)
+    print("\n=== 심각도 요약 ===")
+    for s in (1, 2, 3):
+        print(f"  {SEV_NAME[s]}: {cnt.get(s, 0)}건")
+    print("  (기계 검사로 못 보는 것: 영수증 사진 내용·6요소, 공금카드 번호, 사비집행 사유서·환급 기한, 목적 문장의 타당성 → 사람 또는 AI 심층 검토)")
+
+
 def main():
-    folder = sys.argv[1]
-    h2 = sys.argv[sys.argv.index("--budget-h2") + 1] if "--budget-h2" in sys.argv else None
-    f1 = glob.glob(os.path.join(folder, "1_*.xlsx"))
-    f2 = glob.glob(os.path.join(folder, "2_*.xlsx"))
-    pdfs = glob.glob(os.path.join(folder, "4_*.pdf"))
-    bud = run("1. 합계 검산 (예산안)", check_sums, f1[0]) if f1 else out("SKIP", "1_*.xlsx 없음")
-    acts = run("1. 합계 검산 (회계감사자료)", check_sums, f2[0]) if f2 else None
-    act = next((p for p in (acts or {}).values() if p["items"]), None)
-    bank = None
-    if f2:
-        ws = next((ws for ws in openpyxl.load_workbook(f2[0], data_only=True) if find_header(ws, "통장거래일", "잔액")), None)
-        bank = parse_bank(ws) if ws else None
-    if not act:
-        out("SKIP", "예결산안 시트를 찾지 못해 검사 2~4, 7, 8 생략")
-    else:
-        run("2. 예산 vs 결산 항목 대응", check_budget_vs_actual, bud or {}, act) if bud else out("SKIP", "예산안 없음")
-        run("3. 통장거래내역 vs 거래명세조회서", check_bank, bank, pdfs[0], act) if bank and pdfs else out("SKIP", "통장거래내역 시트 또는 4_*.pdf 없음")
-        run("4. 지출 항목 vs 지출내역증빙자료", check_docx, folder, act)
-        run("4b. 자료 블록별 요약·체크박스·통장 전수 대조", check_docx_items, folder, act, bank)
-    run("5. 영수증 인벤토리", check_receipts, folder, bank or [])
-    run("6. 체크리스트", check_checklist, folder)
-    if h2 and act:
-        run("7. 하반기 예산안", check_h2, h2, act)
-    elif h2:
-        out("SKIP", "예결산안 없음 → 하반기 검사 생략")
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    for flag in ("--budget-h2", "--html"):
+        if flag in sys.argv:
+            i = sys.argv.index(flag)
+            if flag == "--budget-h2":
+                args.append(sys.argv[i + 1])
+            else:
+                args = [a for a in args if a != sys.argv[i + 1]]
+    roots = [a for a in args if os.path.exists(a)]
+    if not roots:
+        print("[SKIP] 검사할 폴더/파일이 없음"); print("CHECK COMPLETE"); return
+    inv = discover(roots)
+    print_inventory(inv)
+    act = inv["actual"][0] if inv["actual"] else None
+    if len(inv["actual"]) > 1:
+        print(f"  참고: 예결산안 시트가 {len(inv['actual'])}개 — 첫 번째({inv['actual'][0]['file']})를 기준으로 하고 나머지는 합계만 검산")
+    bank = inv["bank"][0]["rows"] if inv["bank"] else None
+    for p in inv["current_budget"]:
+        run(f"1. 합계 검산 (당기 예산안 {p['file']})", check_sums, p)
+    for p in inv["actual"]:
+        run(f"1. 합계 검산 (예결산안 {p['file']})", check_sums, p)
+        run("1b. 서식 칸 검사 (재원·분류·비고·비율)", check_form_cells, p)
     if act:
-        run("8. 상반기 결산 총계 요약", check_summary, act, bank)
-    print(f"\n총 FAIL {len(FAILS)}건")
+        run("2. 예산 vs 결산 항목 대응", check_budget_vs_actual, inv["current_budget"], act) if inv["current_budget"] else out("SKIP", "당기 예산안 없음")
+    if bank and inv["bank_pdf"]:
+        run("3. 통장거래내역 vs 거래명세조회서", check_bank, bank, inv["bank_pdf"][0]["path"], act)
+    else:
+        out("SKIP", "통장거래내역 시트 또는 거래명세조회서 pdf 없음 → 통장 대조 생략")
+    if inv["evidence"]:
+        run("4. 지출내역증빙자료 (코드·블록·통장 전수 대조)", check_evidence, inv, act, bank)
+    run("5. 영수증 파일·통장 O/X 표기", check_receipt_marks, bank, inv)
+    run("6. 상품수령확인서", check_receipt_conf, inv)
+    run("7. 체크리스트", check_checklist, inv)
+    run("8. 제출 패키지 (파일명·zip)", check_package, inv, roots)
+    run("9. 차기(하반기) 예산안·사업계획서", check_next_budget, inv, act)
+    if act:
+        run("10. 결산 총계 요약", check_summary, act, bank)
+    print_findings()
+    print(f"\n총 FAIL {len(FAILS)}건 / 지적 {len(FINDINGS)}건")
     print("CHECK COMPLETE")
 
 
 def to_html(text, title):
     """검사 출력 텍스트 → 색 표시된 HTML (Claude 없이 공유용)."""
     import html as H
-    rows = []
+    rows, in_list = [], False
     for ln in text.splitlines():
         e = H.escape(ln)
-        if ln.startswith("=== "): rows.append(f"<h2>{e.strip('= ')}</h2>")
-        elif ln.startswith("[FAIL]"): rows.append(f"<div class='l fail'>{e}</div>")
-        elif ln.startswith("[OK]"): rows.append(f"<div class='l ok'>{e}</div>")
-        elif ln.startswith("[SKIP]"): rows.append(f"<div class='l skip'>{e}</div>")
-        elif ln.strip(): rows.append(f"<div class='d'>{e}</div>")
+        e = re.sub(r"\[([AB]-\d{2,3})\]", r'<span class="rule">\1</span>', e)
+        if ln.startswith("=== "):
+            rows.append(f"<h2>{e.strip('= ')}</h2>")
+        elif ln.startswith("## "):
+            rows.append(f"<h3>{e[3:]}</h3>")
+        elif ln.startswith("### "):
+            rows.append(f"<h4>{e[4:]}</h4>")
+        elif ln.startswith("- "):
+            rows.append(f"<div class='li{' must' if '★필수' in ln else ''}'>{e[2:]}</div>")
+        elif ln.startswith("[FAIL]"):
+            rows.append(f"<div class='l fail'>{e}</div>")
+        elif ln.startswith("[OK]"):
+            rows.append(f"<div class='l ok'>{e}</div>")
+        elif ln.startswith("[SKIP]"):
+            rows.append(f"<div class='l skip'>{e}</div>")
+        elif ln.strip():
+            rows.append(f"<div class='d'>{e}</div>")
     css = ("<style>body{font-family:'Noto Sans KR',system-ui,sans-serif;background:#F4F5F7;color:#1C2430;margin:0}"
-           ".w{max-width:960px;margin:0 auto;padding:28px 20px}h1{font-size:22px}h2{font-size:16px;margin:28px 0 8px;border-top:1px solid #D9DDE3;padding-top:10px}"
+           ".w{max-width:980px;margin:0 auto;padding:28px 20px}h1{font-size:22px}h2{font-size:16px;margin:28px 0 8px;border-top:1px solid #D9DDE3;padding-top:10px}"
+           "h3{font-size:15px;margin:18px 0 4px;color:#2F4E7A}h4{font-size:13px;margin:10px 0 2px;color:#5C6675}"
            ".l{padding:6px 10px;border-left:4px solid;margin:4px 0;white-space:pre-wrap;font-size:14px}.fail{border-color:#A32D2D;background:#F8E7E7}.ok{border-color:#2E6B4F;background:#E3F1EA}.skip{border-color:#9A6A12;background:#F8EFDD}"
            ".d{font-family:'IBM Plex Mono',ui-monospace,monospace;font-size:12.5px;white-space:pre-wrap;padding-left:18px;color:#3B4453}"
+           ".li{font-size:13.5px;padding:3px 0 3px 14px;border-left:3px solid #D9DDE3;margin:2px 0}.li.must{border-color:#A32D2D}"
+           ".rule{font-family:ui-monospace,monospace;font-size:.85em;color:#2F4E7A;background:#E6ECF5;padding:0 5px;border-radius:3px}"
            ".sum{font-size:15px;padding:12px 14px;background:#E6ECF5;border-radius:4px}</style>")
-    n = len(FAILS)
+    cnt = Counter(f["sev"] for f in FINDINGS)
     return (f"<title>{H.escape(title)}</title>{css}<div class='w'><h1>{H.escape(title)}</h1>"
-            f"<p class='sum'>총 FAIL {n}건 — 각 [FAIL] 아래 들여쓴 줄이 위치·금액이며 [A-xx]는 rules/01 규칙 번호</p>{''.join(rows)}</div>")
+            f"<p class='sum'>필수 수정 {cnt.get(1,0)}건 · 감점 위험 {cnt.get(2,0)}건 · 권고 {cnt.get(3,0)}건 — 아래 '코드별·자료별 수정 목록'이 작업 순서표. [A-xx]/[B-xx]는 rules/ 규칙 번호</p>{''.join(rows)}</div>")
 
 
 if __name__ == "__main__":
-    import io, contextlib, datetime
+    import io, contextlib
     html_out = sys.argv[sys.argv.index("--html") + 1] if "--html" in sys.argv else None
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf if html_out else sys.stdout):
@@ -559,6 +823,8 @@ if __name__ == "__main__":
             traceback.print_exc()
             print("CHECK COMPLETE")
     if html_out:
-        text = buf.getvalue(); sys.stdout.write(text)
-        open(html_out, "w").write(to_html(text, f"회계서류 기계 검산 결과 ({datetime.date.today()}) — {os.path.basename(sys.argv[1].rstrip('/'))}"))
+        text = buf.getvalue()
+        sys.stdout.write(text)
+        first = next((a for a in sys.argv[1:] if not a.startswith("--") and os.path.exists(a)), "")
+        open(html_out, "w").write(to_html(text, f"회계서류 기계 검산 결과 ({datetime.date.today()}) — {os.path.basename(first.rstrip('/'))}"))
         sys.stdout.write(f"HTML: {html_out}\n")

@@ -60,7 +60,7 @@ iframe.result{width:100%;height:70vh;border:1px solid var(--line);margin-top:14p
 
 <section class="step" id="s1">
   <h2><span class="n">1</span>파일 올리기 <span class="pill" id="p1">대기</span></h2>
-  <p class="sub">감사원 제출 폴더(예: <code>2026 상반기 감사원 제출 자료(작성중)</code>)를 통째로 고르세요. 하위 폴더의 지출내역증빙자료·영수증까지 함께 읽습니다. 하반기 예산안 폴더를 하나 더 고르면 이월금까지 대조합니다.</p>
+  <p class="sub">감사원 제출 폴더를 통째로 고르거나, 파일을 낱개로 추가하세요. 파일 이름·폴더 구조는 상관없습니다. 시트 헤더와 문서 내용으로 예산안·예결산안·통장거래내역·거래명세조회서·증빙 docx·상품수령확인서·체크리스트를 자동 판별하고, 인식 결과를 결과 맨 위에 표로 보여줍니다. 하반기 예산안·사업계획서를 함께 올리면 이월금·산출근거·사업명까지 대조합니다.</p>
   <div class="row">
     <label class="btn" for="dir">폴더 선택</label><input id="dir" type="file" webkitdirectory multiple>
     <label class="btn secondary" for="files" style="border:1px solid var(--accent)">파일 추가</label><input id="files" type="file" multiple>
@@ -76,7 +76,7 @@ iframe.result{width:100%;height:70vh;border:1px solid var(--line);margin-top:14p
   <div class="row">
     <button id="run" disabled>검사 실행</button>
     <button class="secondary" id="print" disabled>결과 인쇄 / PDF 저장</button>
-    <span class="status" id="st2">처음 실행 시 파이썬 런타임(약 10MB)을 내려받습니다.</span>
+    <span class="status" id="st2">처음 실행 시 파이썬 런타임(약 10MB)을 내려받습니다. 결과 끝의 '코드별·자료별 수정 목록'이 작업 순서표입니다.</span>
   </div>
   <div class="log hidden" id="log2"></div>
   <iframe class="result hidden" id="res" title="검사 결과"></iframe>
@@ -178,33 +178,27 @@ async function stageFiles() {
   }
   log(`파일 ${n}개 적재`);
 }
-function pickFolders() {
-  const roots = [...new Set([...files.keys()].map(p => p.split('/')[0]))];
-  const has = (r, re) => [...files.keys()].some(p => p.startsWith(r + '/') && re.test(p.slice(r.length + 1)));
-  const main = roots.find(r => has(r, /^2_.*\.xlsx$/i)) || roots.find(r => has(r, /^1_.*\.xlsx$/i)) || roots[0];
-  const h2 = roots.find(r => r !== main && has(r, /예산안-.*\.xlsx$/));
-  return { main: '/work/' + main, h2: h2 ? '/work/' + h2 : null };
-}
+function pickFolders() { return { main: '/work' }; }  // 역할은 check.py 가 내용으로 판별하므로 폴더 구조 무관
 $('run').addEventListener('click', async () => {
   $('run').disabled = true; setPill('p2', 'warn', '실행 중'); $('log2').textContent = '';
   try {
     await ensurePy(); await stageFiles();
-    const { main, h2 } = pickFolders(); log('검사 폴더: ' + main + (h2 ? ' / 하반기 예산안: ' + h2 : ''));
-    py.globals.set('MAIN', main); py.globals.set('H2', h2);
+    const { main } = pickFolders(); log('검사 시작 (파일 역할은 내용으로 자동 판별)');
+    py.globals.set('MAIN', main);
     const out = await py.runPythonAsync(`
 import sys, io, contextlib, importlib, json
 sys.path.insert(0, '/app/tools')
 import check; importlib.reload(check); check.FAILS.clear()
-sys.argv = ['check.py', MAIN] + (['--budget-h2', H2] if H2 else [])
+sys.argv = ['check.py', MAIN]
 buf = io.StringIO()
 with contextlib.redirect_stdout(buf):
     try: check.main()
     except Exception as e: print('[SKIP] 치명적 예외:', e)
 text = buf.getvalue()
-json.dumps({'text': text, 'html': check.to_html(text, '기계 검산 결과 — ' + MAIN.split('/')[-1]), 'fails': len(check.FAILS)})`);
+json.dumps({'text': text, 'html': check.to_html(text, '기계 검산 결과'), 'fails': len([f for f in check.FINDINGS if f['sev'] <= 2])})`);
     const r = JSON.parse(out); checkText = r.text;
     $('res').srcdoc = r.html; $('res').classList.remove('hidden'); $('print').disabled = false;
-    setPill('p2', r.fails ? 'fail' : 'ok', r.fails ? `FAIL ${r.fails}건` : '문제 없음');
+    setPill('p2', r.fails ? 'fail' : 'ok', r.fails ? `필수·감점 ${r.fails}건` : '문제 없음');
     $('st2').textContent = `완료 — 붉은 [FAIL] 줄 아래 들여쓴 항목이 고칠 곳입니다.`;
   } catch (e) { setPill('p2', 'fail', '오류'); $('st2').textContent = '실행 오류: ' + e; log(String(e)); }
   $('run').disabled = false;
