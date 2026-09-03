@@ -171,7 +171,7 @@ async function stageFiles() {
     py.FS.mkdirTree(dir);
     const buf = new Uint8Array(await f.arrayBuffer());
     py.FS.writeFile('/work/' + rel, buf);
-    if (rel.toLowerCase().endsWith('.pdf') && !rel.includes('/영수증/')) {
+    if (rel.toLowerCase().endsWith('.pdf')) {
       try { py.FS.writeFile('/work/' + rel + '.txt', await pdfToText(buf.slice())); } catch (e) { log('pdf 텍스트 추출 실패: ' + rel + ' ' + e); }
     }
     n++;

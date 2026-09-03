@@ -238,6 +238,7 @@ def discover(roots):
         else:
             files += [os.path.join(d, f) for d, _, fs in os.walk(r) for f in fs]
     files = sorted(f for f in files if not os.path.basename(f).startswith((".", "~$")) and not f.endswith(".pdf.txt"))
+    inv["all_names"] = [NFC(os.path.basename(f)) for f in files]
     for f in files:
         ext = os.path.splitext(f)[1].lower()
         base = NFC(os.path.basename(f))
@@ -274,7 +275,10 @@ def discover(roots):
                 else:
                     inv["other"].append(f)
             elif ext == ".pdf":
-                t = "\n".join(pdf_pages(f, limit=2))
+                try:
+                    t = "\n".join(pdf_pages(f, limit=2))
+                except ImportError:  # 브라우저(Pyodide)에서 사이드카 없는 pdf → 영수증으로 간주
+                    t = ""
                 if len(PDF_LINE.findall(t)) >= 5:
                     inv["bank_pdf"].append(dict(file=base, path=f))
                 else:
@@ -602,7 +606,7 @@ def check_checklist(inv):
 
 def check_package(inv, roots):
     """검사8: 제출 패키지 — 6종 파일 존재(zip/pdf 여부), zip 내부 잡파일, docx 미변환."""
-    tops = [NFC(f) for r in roots for f in (os.listdir(r) if os.path.isdir(r) else [os.path.basename(r)])]
+    tops = inv["all_names"]  # 어느 깊이에 있든 파일명으로 판단 (웹 업로드는 /work 아래 한 단계 더 들어감)
     want = [("1_", ".xlsx", "예산안"), ("2_", ".xlsx", "회계감사자료"), ("3_", ".zip", "지출내역증빙자료"), ("4_", ".pdf", "거래명세조회서"), ("5_", ".zip", "상품수령확인서"), ("6_", ".pdf", "Check List")]
     miss = [f"{p}…{lab}{ext}" for p, ext, lab in want if not any(t.startswith(p) and t.lower().endswith(ext) for t in tops)]
     if miss:
