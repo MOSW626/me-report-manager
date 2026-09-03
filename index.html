@@ -100,6 +100,7 @@ iframe.result{width:100%;height:70vh;border:1px solid var(--line);margin-top:14p
 </div></main>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/marked/12.0.2/marked.min.js"></script>
 <script src="https://cdn.jsdelivr.net/pyodide/v0.26.4/full/pyodide.js"></script>
 <script>
@@ -170,12 +171,29 @@ async function stageFiles() {
     py.FS.mkdirTree(dir);
     const buf = new Uint8Array(await f.arrayBuffer());
     py.FS.writeFile('/work/' + rel, buf);
-    if (rel.toLowerCase().endsWith('.pdf')) {
-      try { py.FS.writeFile('/work/' + rel + '.txt', await pdfToText(buf.slice())); } catch (e) { log('pdf 텍스트 추출 실패: ' + rel + ' ' + e); }
-    }
-    n++;
+    n += await stageOne(rel, buf);
   }
   log(`파일 ${n}개 적재`);
+}
+// 파일 하나를 /work 에 놓는다. pdf 는 사이드카 텍스트를 만들고, zip(최종 제출 3_·5_ 또는 6종 묶음)은 <zip이름>/ 폴더에 풀어 재귀 적재 (check.py 는 그 폴더가 있으면 zip 을 다시 풀지 않는다)
+async function stageOne(rel, buf) {
+  let n = 1;
+  if (rel.toLowerCase().endsWith('.pdf')) {
+    try { py.FS.writeFile('/work/' + rel + '.txt', await pdfToText(buf.slice())); } catch (e) { log('pdf 텍스트 추출 실패: ' + rel + ' ' + e); }
+  } else if (rel.toLowerCase().endsWith('.zip')) {
+    try {
+      const z = await JSZip.loadAsync(buf, { decodeFileName: b => { try { return new TextDecoder('utf-8', { fatal: true }).decode(b); } catch (e) { return new TextDecoder('euc-kr').decode(b); } } });
+      const base = rel.slice(0, -4);
+      for (const [name, ent] of Object.entries(z.files)) {
+        if (ent.dir || name.includes('__MACOSX') || name.split('/').pop().startsWith('.')) continue;
+        const sub = base + '/' + name.normalize('NFC'); py.FS.mkdirTree('/work/' + sub.split('/').slice(0, -1).join('/'));
+        const b = new Uint8Array(await ent.async('arraybuffer')); py.FS.writeFile('/work/' + sub, b);
+        n += await stageOne(sub, b);
+      }
+      log(`zip 풀기: ${rel}`);
+    } catch (e) { log('zip 풀기 실패: ' + rel + ' ' + e); }
+  }
+  return n;
 }
 async function runCheck() {
   $('run').disabled = true; setPill('p2', 'warn', '실행 중'); $('log2').textContent = '';

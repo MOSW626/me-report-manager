@@ -65,8 +65,20 @@ def pptx_text(p):
     return '\n'.join(out)
 
 def zip_list(p):
+    """목록 + zip 안 pdf/docx 본문 (최종 제출 3_·5_ zip 은 pdf 만 들어 있으므로 여기서 읽는다)."""
+    import tempfile
+    out = []
     with zipfile.ZipFile(p) as z:
-        return '\n'.join(f"{i.filename}\t{i.file_size}" for i in z.infolist())
+        for i in z.infolist():
+            try: name = i.filename.encode('cp437').decode('utf8')
+            except (UnicodeEncodeError, UnicodeDecodeError): name = i.filename
+            out.append(f"{name}\t{i.file_size}")
+            ext = pathlib.Path(name).suffix.lower()
+            if ext in ('.pdf', '.docx', '.xlsx', '.zip') and '__MACOSX' not in name:
+                tmp = pathlib.Path(tempfile.mkdtemp()) / pathlib.Path(name).name
+                tmp.write_bytes(z.read(i))
+                out.append(f"\n=== MEMBER: {name} ===\n" + HANDLERS[ext](tmp))
+    return '\n'.join(out)
 
 HANDLERS = {'.docx': docx_text, '.xlsx': xlsx_text, '.pdf': pdf_text, '.pptx': pptx_text, '.zip': zip_list}
 IMG = {'.heic', '.jpg', '.jpeg', '.png'}
