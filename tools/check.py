@@ -154,7 +154,9 @@ def pdf_row(line):
 def pdf_pages(path, limit=None):
     """pdf → 페이지 텍스트 리스트. <path>.txt 사이드카가 있으면 그것을 쓴다."""
     if os.path.exists(path + ".txt"):
-        return [open(path + ".txt", encoding="utf-8").read()]
+        t = open(path + ".txt", encoding="utf-8").read()
+        pages = t.split("\f") if "\f" in t else [t]  # 웹 사이드카는 페이지를 \f 로 구분
+        return pages[:limit] if limit else pages
     import pdfplumber
     with pdfplumber.open(path) as pdf:
         return [pg.extract_text() or "" for pg in (pdf.pages[:limit] if limit else pdf.pages)]
@@ -375,6 +377,12 @@ def discover(roots, force=None):
                     inv["evidence"].append(dict(file=base, path=f, code=m[1] if m else (re.search(r"코드\s*:\s*(\S+)", t) or [None, "?"])[1]))
                 elif "상품수령확인서" in head or "상품확인서" in head:
                     inv["receipt_conf"].append(dict(file=base, path=f, code=(CODE_RE.match(base) or [None, "?"])[1]))
+                elif "심의요구" in head or "심의요구" in base:
+                    inv["review_req"].append(dict(file=base, path=f))
+                elif "사업계획서" in head:
+                    inv["plan"].append(dict(file=base, path=f))
+                elif "사업보고서" in head:
+                    inv["report"].append(dict(file=base, path=f))
                 elif not t.strip() and "지출내역증빙자료" in base:  # 이미지로만 저장된 pdf → 파일명으로 역할, 블록 검사는 불가
                     inv["evidence"].append(dict(file=base, path=f, code=(CODE_RE.match(base) or [None, "?"])[1], notext=True))
                 elif not t.strip() and "확인서" in base:
@@ -663,6 +671,11 @@ def check_evidence(inv, act, bank):
             if r["row"] not in used:
                 bad.append(note(1, "A-25", c, "", f"통장 {r['row']}행 {r['date']} '{r['desc']}' {r['exp']:,.0f} 에 대응하는 자료 블록 없음 → 블록 추가"))
     out("FAIL" if bad else "OK", f"자료 블록 {total}개 검사: 문제 {len(bad)}건" + "".join("\n       " + b for b in bad))
+    priv = [(c, b) for c, es in sorted(ev.items()) for e in es if not e.get("notext") for b in docx_blocks(e["path"]) if b["form"] == "사비집행"]
+    if priv:
+        lst = ", ".join(f"{c} 자료{b['n']}({(b['date'] or '')[4:6]}/{(b['date'] or '')[6:8]} {b['amt'] or 0:,.0f})" for c, b in priv)
+        note(3, "A-50", "사비집행", "", f"사비집행 {len(priv)}건 — 사유서를 사업일 72시간 내 감사원 구글폼으로 냈는지 확인 (패키지로는 확인 불가): {lst}")
+        print(f"       참고: 사비집행 {len(priv)}건 사유서 제출 여부 확인 필요 [A-50]")
 
 
 def check_receipt_marks(bank, inv):
@@ -711,8 +724,14 @@ def check_receipt_conf(inv):
             continue
         if rc["path"].lower().endswith(".pdf"):  # 서명은 이미지 → 이름 중복만 검사, 서명은 수동
             txt = "\n".join(pdf_pages(rc["path"])).replace("\u200b", "")
-            names = re.findall(r"^([가-힣]{2,4})\s+\S+\s+\d{7,8}\s", txt, re.M)
+            rows_ = re.findall(r"^([가-힣]{2,4})\s+\S+\s+(\d{7,9})\s+(\S+)", txt, re.M)
+            names = [r_[0] for r_ in rows_]
             print(f"       {rc['file']}: 수령인 {len(names)}명 — 서명은 pdf 이미지라 수동 확인 [A-31]")
+            for nm, sid, dt in rows_:
+                if len(sid) != 8:
+                    bad.append(note(3, "A-31", rc["code"], "상품수령확인서", f"{nm} 학번 '{sid}' {len(sid)}자리 → 8자리"))
+                if not re.fullmatch(r"\d{4}\.\d{2}\.\d{2}\.", dt):
+                    bad.append(note(3, "A-31", rc["code"], "상품수령확인서", f"{nm} 수령일자 '{dt}' → YYYY.MM.DD. 형식"))
             dup = [k for k, v in Counter(names).items() if v > 1]
             sec = txt.split("수령인 목록")[-1]
             remark = [l for l in sec.splitlines() if l.strip() and not re.match(r"^[가-힣]{2,4}\s+\S+\s+\d{7,8}\s", l) and not re.search(r"성\s*명|귀하|KAIST|BAI", l)]
@@ -835,7 +854,7 @@ def check_next_budget(inv, act):
     # 사업계획서
     if inv["plan"]:
         plan = sorted(inv["plan"], key=lambda p: ver_no(p["file"]))[-1]
-        txt = docx_text(plan["path"])
+        txt = doc_text(plan["path"])
         names = sorted({it["name"].split("/")[0] for it in main["items"] if it["kind"] == "지출"})
         miss = [x for x in names if x not in txt]
         if miss:
@@ -887,7 +906,7 @@ def check_submit_info(p):
 
 def plan_amounts(path, label):
     """사업계획서/사업보고서 docx → [(사업명, 금액합)] : 개요표의 사업명 순서와 '4) 사업 예산/결산' 줄을 순서대로 짝짓는다."""
-    lines = docx_text(path).splitlines()
+    lines = doc_text(path).splitlines()
     names, amts = [], []
     in_tbl = False
     for ln in lines:
@@ -1251,3 +1270,270 @@ if __name__ == "__main__":
         first = next((a for a in sys.argv[1:] if not a.startswith("--") and os.path.exists(a)), "")
         open(html_out, "w").write(to_html(text, f"회계서류 기계 검산 결과 ({datetime.date.today()}) — {os.path.basename(first.rstrip('/'))}"))
         sys.stdout.write(f"HTML: {html_out}\n")
+
+
+# ---------------------------------------------------------------- 증빙 사진 판독 (Claude vision) — CLI(tools/vision.py)·웹 공용
+# 흐름: vision_jobs() 로 "코드별 블록 + 페이지/이미지" 작업 목록 → (CLI 는 pdftoppm/docx 미디어, 웹은 pdf.js/JSZip 으로 이미지 생성) →
+#       Claude 에 vision_prompt()+VISION_SCHEMA 로 보내 JSON 응답 → vision_eval() 이 블록 정보·통장·거래명세조회서와 대조해 지적 생성.
+ATT_TYPES = ["영수증", "카드매출전표", "현금영수증", "이체확인증", "통장거래내역", "물품사진", "결제화면", "견적서", "기타"]
+VISION_SCHEMA = {
+    "type": "object", "additionalProperties": False, "required": ["blocks"],
+    "properties": {"blocks": {"type": "array", "items": {
+        "type": "object", "additionalProperties": False, "required": ["n", "attachments", "issues", "personal_info_exposed"],
+        "properties": {
+            "n": {"type": "integer", "description": "자료 번호(입력의 n 그대로)"},
+            "attachments": {"type": "array", "items": {
+                "type": "object", "additionalProperties": False,
+                "required": ["type", "amount", "date", "merchant", "approval_no", "legible"],
+                "properties": {
+                    "type": {"type": "string", "enum": ATT_TYPES},
+                    "amount": {"type": ["integer", "null"], "description": "증빙에 찍힌 총액(원). 안 보이면 null"},
+                    "date": {"type": ["string", "null"], "description": "증빙의 거래일 YYYY-MM-DD. 안 보이면 null"},
+                    "merchant": {"type": ["string", "null"]},
+                    "approval_no": {"type": ["string", "null"], "description": "카드매출전표 승인번호"},
+                    "legible": {"type": "boolean", "description": "금액·날짜를 읽을 수 있을 만큼 선명한가"}}}},
+            "issues": {"type": "array", "items": {"type": "string"}, "description": "사람이 봐야 할 점 (잘림, 흐림, 금액 불일치, 개인정보 노출 등) 한국어 한 줄씩"},
+            "personal_info_exposed": {"type": "boolean", "description": "카드번호 전체·주민번호 등 가려야 할 정보가 보이는가"}}}}}}
+RECEIPTS_SCHEMA = {
+    "type": "object", "additionalProperties": False, "required": ["files"],
+    "properties": {"files": {"type": "array", "items": {
+        "type": "object", "additionalProperties": False, "required": ["file", "type", "amount", "date", "merchant", "legible"],
+        "properties": {"file": {"type": "string"}, "type": {"type": "string", "enum": ATT_TYPES},
+                       "amount": {"type": ["integer", "null"]}, "date": {"type": ["string", "null"]},
+                       "merchant": {"type": ["string", "null"]}, "legible": {"type": "boolean"}}}}}}
+
+
+def docx_block_images(path):
+    """지출내역증빙자료 docx → 블록별 [(미디어 파일명, bytes)] (문서 순서의 r:embed 를 '지출 내역 요약' 단위로 나눔)."""
+    with zipfile.ZipFile(path) as z:
+        xml = z.read("word/document.xml").decode("utf8", "ignore")
+        rels = z.read("word/_rels/document.xml.rels").decode("utf8", "ignore")
+        rid = dict(re.findall(r'Id="(rId\d+)"[^>]*Target="([^"]+)"', rels)) | {b: a for a, b in re.findall(r'Target="([^"]+)"[^>]*Id="(rId\d+)"', rels)}
+        out_ = []
+        for part in xml.split("지출 내역 요약")[1:]:
+            imgs = []
+            for r in re.findall(r'r:embed="(rId\d+)"', part):
+                t = rid.get(r, "")
+                name = "word/" + t.lstrip("/") if not t.startswith("word/") else t
+                try:
+                    imgs.append((os.path.basename(name), z.read(name)))
+                except KeyError:
+                    pass
+            out_.append(imgs)
+    return out_
+
+
+_PDF_IMG_CACHE = {}
+
+
+def pdf_block_images(path, pages):
+    """pdf 의 지정 페이지들에 붙은 이미지 [(이름, media_type, bytes)] (pypdf, 렌더 없이 원본 스트림). 페이지 과반에 반복되는 이미지(양식 배경)는 제외."""
+    import hashlib
+    if path not in _PDF_IMG_CACHE:
+        import pypdf
+        r = pypdf.PdfReader(path); per = []
+        for pg in r.pages:
+            items = []
+            for im in pg.images:
+                try:
+                    data = im.data
+                except Exception:
+                    continue
+                mt = "image/png" if data[:4] == b"\x89PNG" else "image/jpeg" if data[:2] == b"\xff\xd8" else None
+                if mt:
+                    items.append((im.name, mt, data, hashlib.md5(data).hexdigest()))
+            per.append(items)
+        cnt = Counter(h for items in per for h in {x[3] for x in items})
+        bg = {h for h, k in cnt.items() if len(per) >= 3 and k > len(per) / 2}
+        _PDF_IMG_CACHE[path] = [[(n, mt, d) for n, mt, d, h in items if h not in bg] for items in per]
+    per = _PDF_IMG_CACHE[path]
+    return [(f"p{p}_{n}", mt, d) for p in pages if 0 < p <= len(per) for n, mt, d in per[p - 1]]
+
+
+def block_images(path, block):
+    """블록 하나의 첨부 이미지 [(이름, media_type, bytes)] — pdf 는 페이지 기준, docx 는 미디어 기준."""
+    if path.lower().endswith(".pdf"):
+        return pdf_block_images(path, block.get("pages") or [])
+    media = docx_block_images(path)
+    i = block["n"] - 1
+    return [(n, "image/png" if d[:4] == b"\x89PNG" else "image/jpeg" if d[:2] == b"\xff\xd8" else "image/gif" if d[:3] == b"GIF" else "", d) for n, d in (media[i] if 0 <= i < len(media) else [])]
+
+
+def block_images_b64(path, block_json):
+    """브라우저용: block_images 를 base64 JSON 으로."""
+    import json, base64
+    return json.dumps([dict(name=n, mt=mt, b64=base64.standard_b64encode(d).decode()) for n, mt, d in block_images(path, json.loads(block_json)) if mt])
+
+
+def file_image_b64(path):
+    """브라우저용: 영수증 폴더 파일(이미지 또는 pdf 1쪽) → [{name, mt, b64}]."""
+    import json, base64
+    if path.lower().endswith(".pdf"):
+        ims = pdf_block_images(path, [1])[:3]
+    else:
+        d = open(path, "rb").read(); mt = "image/png" if d[:4] == b"\x89PNG" else "image/jpeg" if d[:2] == b"\xff\xd8" else ""
+        ims = [(os.path.basename(path), mt, d)] if mt else []
+    return json.dumps([dict(name=n, mt=mt, b64=base64.standard_b64encode(d).decode()) for n, mt, d in ims if mt])
+
+
+def vision_jobs(inv=None):
+    """감사원 증빙 판독 작업 목록. evidence: 코드별 블록·페이지(pdf) 또는 미디어 이름(docx). receipts: 영수증 폴더 파일."""
+    inv = inv or INV
+    jobs = []
+    for e in sorted([x for x in inv["evidence"] if x.get("target") == "감사원"], key=lambda x: x["file"]):
+        if e.get("notext"):
+            jobs.append(dict(kind="evidence", code=e["code"], file=e["file"], path=e["path"], notext=True, blocks=[])); continue
+        blocks = docx_blocks(e["path"])
+        if e["path"].lower().endswith(".pdf"):
+            pages = [pg.replace("​", "") for pg in pdf_pages(e["path"])]
+            starts = [i + 1 for i, pg in enumerate(pages) if "지출 내역 요약" in pg]
+            ends = starts[1:] + [len(pages) + 1]
+            for b, a, z in zip(blocks, starts, ends):
+                b["pages"] = list(range(a, z))
+            media = None
+        else:
+            media = docx_block_images(e["path"])
+            for i, b in enumerate(blocks):
+                b["pages"] = []; b["media"] = [m for m, _ in media[i]] if i < len(media) else []
+        jobs.append(dict(kind="evidence", code=e["code"], file=e["file"], path=e["path"], notext=False, is_pdf=e["path"].lower().endswith(".pdf"),
+                         blocks=[{k: b[k] for k in ("n", "date", "wd", "form", "amt", "purpose", "checks", "pages") if k in b} | ({"media": b["media"]} if "media" in b else {}) for b in blocks]))
+    rf = [f for f in inv["receipt_file"] + inv["receipt_img"] if not f.lower().endswith(".heic")]
+    if rf:
+        jobs.append(dict(kind="receipts", files=[dict(file=NFC(os.path.relpath(f, os.path.commonpath(rf) if len(rf) > 1 else os.path.dirname(f))), path=f) for f in sorted(rf)]))
+    return jobs
+
+
+def vision_prompt(kind):
+    if kind == "receipts":
+        return """당신은 학생회 회계 증빙 사진을 분류·판독한다. 각 이미지 앞에 파일명이 텍스트로 주어진다.
+파일마다 무엇인지(영수증/카드매출전표/현금영수증/이체확인증/통장거래내역/물품사진/결제화면/견적서/기타), 찍힌 총액(원), 거래일(YYYY-MM-DD), 상호를 읽어 JSON 으로만 답한다.
+보이는 것만 적고 추측하지 않는다. 안 보이면 null, 흐리면 legible=false."""
+    return """당신은 KAIST 학생회 회계감사의 「지출내역증빙자료」 첨부 사진을 판독한다.
+입력: 한 코드의 자료 블록 목록(JSON: n, 사업일 date, 거래형태 form, 거래금액 amt, 목적, 체크박스 checks, 이미지가 속한 블록)과 그 블록들의 페이지 이미지.
+각 이미지 앞에 "블록 n / 페이지 p" 텍스트가 붙어 있다. 양식 페이지(제목 '지출내역증빙자료', 표, KAIST 워터마크)에도 사진이 붙어 있을 수 있다.
+블록마다 실제로 붙어 있는 증빙을 하나씩 attachments 로 적는다: 종류, 찍힌 총액(원, 숫자만), 거래일(YYYY-MM-DD), 상호, 카드매출전표면 승인번호, 판독 가능 여부.
+- 카드매출전표 = 승인번호·카드번호 일부·승인금액·일시가 있는 전표. 은행 앱 '거래내역/이체확인증' 캡처는 통장거래내역 또는 이체확인증.
+- issues 에는 사람이 봐야 할 것만 한 줄씩(잘림·흐림·금액 불일치·같은 사진 중복·불필요한 큰 화면 캡처·개인정보 노출). 문제없으면 빈 배열.
+- 보이는 것만 적는다. 안 보이면 null. 추측 금지. JSON 으로만 답한다."""
+
+
+def _bank_pdf_rows(inv):
+    try:
+        bp = [x for x in inv["bank_pdf"] if x.get("target") == "감사원"]
+        return parse_pdf(bp[0]["path"])[0] if bp else []
+    except Exception:
+        return []
+
+
+def vision_eval(results, inv=None):
+    """Claude 판독 결과(vision_jobs 순서의 [{code, blocks:[...]}] / {kind:'receipts', files:[...]}) → 지적(FINDINGS) + 마크다운."""
+    global TARGET
+    inv = inv or INV; TARGET = "감사원"
+    jobs = {j["code"]: j for j in vision_jobs(inv) if j["kind"] == "evidence"}
+    bank = next((b["rows"] for b in inv["bank"] if b.get("target") == "감사원"), [])
+    pdfrows = _bank_pdf_rows(inv)
+    md, bad, n_att = ["# 증빙 사진 판독 결과", ""], [], 0
+    d8 = lambda s: (s or "").replace("-", "")[:8]
+    for r in results:
+        if r.get("kind") == "receipts":
+            continue
+        job = jobs.get(r.get("code"))
+        if not job:
+            continue
+        bmeta = {b["n"]: b for b in job["blocks"]}
+        md.append(f"## {job['code']} — {job['file']}")
+        if not bmeta:  # 텍스트 없는 pdf: 규칙 대조 없이 판독 내용만
+            md.append("텍스트 없는 이미지 pdf 라 블록·통장 대조는 못 하고 판독 내용만 적음.")
+            for rb in r.get("blocks", []):
+                atts = rb.get("attachments", []); n_att += len(atts)
+                md.append(f"- 페이지 묶음 {abs(rb.get('n', 0))}: " + ("; ".join(f"{a['type']}{'' if a.get('amount') is None else ' ' + format(a['amount'], ',')}{'' if not a.get('date') else ' ' + a['date']}" for a in atts) or "첨부 없음") + ("  ⚠ " + " / ".join(rb["issues"]) if rb.get("issues") else ""))
+                for iss in rb.get("issues", []):
+                    bad.append(note(3, "A-61", job["code"], "", f"AI 관찰: {iss}"))
+            md.append(""); continue
+        md.append("| 자료 | 사업일 | 거래형태 | 금액 | 판독된 첨부 | 판정 |"); md.append("|---|---|---|---|---|---|")
+        for rb in r.get("blocks", []):
+            b = bmeta.get(rb.get("n"))
+            if not b:
+                continue
+            tag, c = f"자료{b['n']}", job["code"]
+            atts = rb.get("attachments", []); n_att += len(atts)
+            types = [a["type"] for a in atts]
+            prob = []
+            has = lambda *ts: any(t in types for t in ts)
+            if not atts:
+                prob.append(note(1, "A-27", c, tag, "판독 결과 첨부 증빙 없음"))
+            else:
+                if b["form"] == "공금카드결제":
+                    if not has("영수증", "현금영수증"):
+                        prob.append(note(2, "A-27", c, tag, f"구매 영수증 없음 (첨부: {', '.join(types)})"))
+                    if not has("카드매출전표", "통장거래내역", "현금영수증"):
+                        prob.append(note(2, "A-57", c, tag, f"카드매출전표(또는 체크카드 출금내역) 없음 (첨부: {', '.join(types)})"))
+                elif b["form"] == "사비집행":
+                    if not has("영수증", "현금영수증", "카드매출전표", "결제화면"):
+                        prob.append(note(2, "A-27", c, tag, f"개인 결제 증빙(영수증·전표) 없음 (첨부: {', '.join(types)})"))
+                    if not has("이체확인증", "통장거래내역"):
+                        prob.append(note(2, "A-56", c, tag, f"공금→개인 이체확인증 없음 (첨부: {', '.join(types)})"))
+                elif b["form"] == "계좌이체" and not has("이체확인증", "통장거래내역"):
+                    prob.append(note(2, "A-56", c, tag, f"계좌이체명세서 없음 (첨부: {', '.join(types)})"))
+                # 체크박스 ↔ 실제 첨부
+                chk = b.get("checks") or []
+                want = {"영수증": ("영수증",), "카드매출전표": ("카드매출전표",), "출금명세서/현금영수증": ("현금영수증", "통장거래내역"), "개인/법인통장이체명세서": ("이체확인증", "통장거래내역")}
+                for k, ts in want.items():
+                    if any(k in x for x in chk) and not has(*ts):
+                        prob.append(note(2, "A-56", c, tag, f"'{k}' ☑ 인데 판독된 첨부에 없음"))
+                # 금액·날짜
+                amts = [a["amount"] for a in atts if a.get("amount") is not None]
+                if amts and b["amt"] is not None and not any(abs(a - b["amt"]) < 0.5 for a in amts):
+                    prob.append(note(2, "A-26", c, tag, f"첨부 금액 {sorted(set(amts))} 중 거래금액 {b['amt']:,.0f} 과 같은 것이 없음"))
+                dates = [d8(a["date"]) for a in atts if a.get("date")]
+                if dates and b["date"] and b["date"] not in dates and b["form"] != "사비집행":
+                    prob.append(note(3, "A-26", c, tag, f"첨부 거래일 {sorted(set(dates))} ≠ 사업일 {b['date']}"))
+                # 카드매출전표 ↔ 거래명세조회서 (같은 날 같은 금액 출금)
+                for a in atts:
+                    if a["type"] == "카드매출전표" and a.get("amount") and a.get("date") and pdfrows:
+                        if not any(t["date"] == d8(a["date"]) and t["exp"] == a["amount"] for t in pdfrows):
+                            near = [t for t in pdfrows if t["exp"] == a["amount"]]
+                            prob.append(note(2, "A-21", c, tag, f"전표 {a['date']} {a['amount']:,}원이 거래명세조회서 같은 날 출금에 없음" + (f" (같은 금액 출금일: {sorted({t['date'] for t in near})})" if near else "")))
+                if any(not a.get("legible", True) for a in atts):
+                    prob.append(note(3, "A-61", c, tag, "판독 불가 수준으로 흐리거나 작은 첨부 있음"))
+            if rb.get("personal_info_exposed"):
+                prob.append(note(3, "A-05", c, tag, "카드번호 전체 등 개인정보 노출 → 가리기"))
+            for iss in rb.get("issues", []):
+                prob.append(note(3, "A-61", c, tag, f"AI 관찰: {iss}"))
+            bad += prob
+            md.append(f"| {tag} | {b['date']} | {b['form']} | {b['amt'] or 0:,.0f} | " + "; ".join(f"{a['type']}{'' if a.get('amount') is None else ' ' + format(a['amount'], ',')}{'' if not a.get('date') else ' ' + a['date']}" for a in atts) + " | " + ("이상 없음" if not prob else "<br>".join(x.split(": ", 1)[-1] for x in prob)) + " |")
+        md.append("")
+    rec = next((r for r in results if r.get("kind") == "receipts"), None)
+    if rec:
+        md.append("## 영수증 폴더 파일 판독 (작성중 단계)")
+        md.append("| 파일 | 종류 | 금액 | 날짜 | 상호 | 통장 대응 |"); md.append("|---|---|---|---|---|---|")
+        used = set()
+        for f in rec.get("files", []):
+            hit = None
+            if f.get("amount"):
+                cands = [r for r in bank if r["row"] not in used and (r["exp"] == f["amount"] or r["inc"] == f["amount"]) and (not f.get("date") or abs(int(r["date"][:8]) - int(d8(f["date"]) or 0)) <= 7)]
+                hit = cands[0] if cands else None
+            if hit:
+                used.add(hit["row"])
+            elif f["type"] in ("영수증", "카드매출전표", "이체확인증", "현금영수증") and f.get("amount"):
+                bad.append(note(3, "A-22", "영수증", f["file"], f"{f['type']} {f['amount']:,}원({f.get('date')}) 에 대응하는 통장 행 없음 → 다른 반기 자료거나 미기재"))
+            md.append(f"| {f['file']} | {f['type']} | {f.get('amount') or ''} | {f.get('date') or ''} | {f.get('merchant') or ''} | " + (f"{hit['row']}행 {hit['code']} {hit['desc']}" if hit else "없음") + " |")
+        miss = [r for r in bank if r["exp"] and str(r["code"]).isdigit() and r["row"] not in used]
+        if miss:
+            md.append(""); md.append(f"통장 지출 행 중 영수증 폴더에서 같은 금액 파일을 못 찾은 것 {len(miss)}건: " + ", ".join(f"{r['row']}행 {r['code']} {r['exp']:,}" for r in miss[:40]))
+        md.append("")
+    sev = Counter(f["sev"] for f in FINDINGS[-len(bad):]) if bad else Counter()
+    md.insert(2, f"첨부 {n_att}개 판독 · 지적 {len(bad)}건 (필수 {sev[1]} / 감점 위험 {sev[2]} / 권고 {sev[3]}) — 상세는 각 표의 판정 열")
+    md.append("## 지적 목록"); md += [f"- {x}" for x in bad] or ["- 없음"]
+    return "\n".join(md)
+
+
+def vision_jobs_json():
+    """브라우저용: 작업 목록 JSON (경로는 /work 기준 그대로)."""
+    import json
+    return json.dumps(vision_jobs(), ensure_ascii=False)
+
+
+def vision_eval_json(results_json):
+    import json
+    return vision_eval(json.loads(results_json))

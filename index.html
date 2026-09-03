@@ -90,6 +90,7 @@ iframe.result{width:100%;height:70vh;border:1px solid var(--line);margin-top:14p
     <select id="ruleset"><option value="auto">규칙 세트: 자동 (기계 검사 판정대로, 둘 다면 2회)</option><option value="감사원">감사원 규칙 (A) 만</option><option value="총학">총학 규칙 (B) 만</option></select>
     <select id="model"><option value="claude-sonnet-5">Sonnet 5 (기본, 빠름)</option><option value="claude-opus-5">Opus 5 (정밀)</option></select>
     <button id="ai" disabled>AI 검토 실행</button>
+    <button id="vis" disabled title="지출내역증빙자료의 첨부 사진(영수증·전표·이체확인증)과 영수증 폴더 이미지를 Claude 에 보여 주고 블록·통장·거래명세조회서와 대조">증빙 사진 판독</button>
     <button class="secondary" id="forget">키 지우기</button>
     <span class="status" id="st3"></span>
   </div>
@@ -128,7 +129,7 @@ function renderInv() {
   inv.classList.toggle('hidden', files.size === 0);
   $('invcount').textContent = files.size ? `${files.size}개 파일` : '';
   setPill('p1', files.size ? 'ok' : '', files.size ? '준비됨' : '대기');
-  $('run').disabled = files.size === 0; $('ai').disabled = files.size === 0;
+  $('run').disabled = files.size === 0; $('ai').disabled = files.size === 0; $('vis').disabled = files.size === 0;
 }
 $('dir').addEventListener('change', e => addFiles(e.target.files, true));
 $('files').addEventListener('change', e => addFiles(e.target.files, false));
@@ -136,8 +137,9 @@ $('clear').addEventListener('click', () => { files.clear(); renderInv(); });
 
 // ---------- PDF → 텍스트 (pdf.js) : check.py 의 <pdf>.txt 사이드카 ----------
 async function pdfToText(buf) {
-  const pdf = await pdfjsLib.getDocument({ data: buf }).promise; const out = [];
+  const pdf = await pdfjsLib.getDocument({ data: buf }).promise; const pages = [];
   for (let i = 1; i <= pdf.numPages; i++) {
+    const out = [];
     const tc = await (await pdf.getPage(i)).getTextContent(); const rows = new Map();
     for (const it of tc.items) { if (!it.str) continue; const y = Math.round(it.transform[5] / 2) * 2; if (!rows.has(y)) rows.set(y, []); rows.get(y).push({ x: it.transform[4], w: it.width, s: it.str }); }
     for (const y of [...rows.keys()].sort((a, b) => b - a)) {
@@ -145,9 +147,9 @@ async function pdfToText(buf) {
       for (let k = 0; k < its.length; k++) { if (k > 0) { const gap = its[k].x - (its[k - 1].x + its[k - 1].w); line += gap > 1.5 ? ' ' : ''; } line += its[k].s; }
       out.push(line);
     }
-    out.push('');
+    pages.push(out.join('\n'));
   }
-  return out.join('\n');
+  return pages.join('\f');  // 페이지 구분 = \f (check.pdf_pages 가 나눠 읽음)
 }
 
 // ---------- 2. Pyodide ----------
@@ -155,9 +157,9 @@ async function ensurePy() {
   if (py) return py;
   $('st2').textContent = '파이썬 런타임 불러오는 중…'; log('pyodide 로드');
   py = await loadPyodide({ indexURL: 'https://cdn.jsdelivr.net/pyodide/v0.26.4/full/' });
-  log('패키지 설치 (openpyxl, lxml, python-docx)');
+  log('패키지 설치 (openpyxl, lxml, python-docx, pypdf, pillow)');
   await py.loadPackage(['lxml', 'micropip']);
-  await py.runPythonAsync(`import micropip\nawait micropip.install(['openpyxl', 'python-docx'])`);
+  await py.runPythonAsync(`import micropip\nawait micropip.install(['openpyxl', 'python-docx', 'pypdf', 'pillow'])`);
   py.FS.mkdirTree('/app/tools');
   for (const f of ['check.py', 'extract.py']) py.FS.writeFile('/app/tools/' + f, await (await fetch('tools/' + f, { cache: 'no-store' })).text());
   log('준비 완료');
@@ -273,6 +275,89 @@ $('ai').addEventListener('click', async () => {
     setPill('p3', 'ok', '완료'); $('st3').textContent = '완료. .md 저장 또는 복사해서 사무국장에게 전달하세요.';
   } catch (e) { setPill('p3', 'fail', '오류'); $('st3').textContent = '오류: ' + e.message; }
   $('ai').disabled = false;
+});
+
+// ---------- 4. 증빙 사진 판독 (Claude vision) ----------
+const VIS_MAX = 40;  // 요청당 이미지 상한 (API 한도 100)
+const MT = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp' };
+async function shrink(blob, max = 1400) {  // 이미지 → JPEG dataURL (긴 변 max px)
+  const bmp = await createImageBitmap(blob); const k = Math.min(1, max / Math.max(bmp.width, bmp.height));
+  const cv = document.createElement('canvas'); cv.width = Math.round(bmp.width * k); cv.height = Math.round(bmp.height * k);
+  cv.getContext('2d').drawImage(bmp, 0, 0, cv.width, cv.height); return cv.toDataURL('image/jpeg', 0.82);
+}
+const b64Blob = (b64, mt) => new Blob([Uint8Array.from(atob(b64), c => c.charCodeAt(0))], { type: mt });
+const imgBlock = (dataUrl) => ({ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: dataUrl.split(',')[1] } });
+async function pyImages(expr) {  // python 이 꺼낸 원본 이미지 [{name, mt, b64}] → [{name, dataUrl}] (브라우저 네이티브 디코더로 축소)
+  const out = [];
+  for (const im of JSON.parse(await py.runPythonAsync(expr))) { try { out.push({ name: im.name, dataUrl: await shrink(b64Blob(im.b64, im.mt)) }); } catch (e) { log('이미지 변환 실패: ' + im.name); } }
+  return out;
+}
+async function visionRequests(jobs) {  // 작업 → [{job, chunk, content}]
+  const reqs = [];
+  for (const job of jobs) {
+    if (job.kind === 'evidence') {
+      let blocks = job.blocks;
+      if (job.notext) {  // 텍스트 없는 pdf: 페이지를 묶어 가짜 블록
+        const n = await py.runPythonAsync(`len(check.pdf_pages(${JSON.stringify(job.path)}))`); blocks = [];
+        for (let i = 0; i < n; i += 10) blocks.push({ n: -(i / 10 + 1), date: null, form: '?', amt: null, purpose: '(텍스트 없는 pdf)', checks: null, pages: Array.from({ length: Math.min(10, n - i) }, (_, k) => i + k + 1) });
+      }
+      let chunk = [], imgs = [], cnt = 0;
+      const flush = () => { if (chunk.length) { const meta = chunk.map(b => ({ n: b.n, date: b.date, wd: b.wd, form: b.form, amt: b.amt, purpose: b.purpose, checks: b.checks })); reqs.push({ job, chunk: [...chunk], content: [{ type: 'text', text: '블록 목록(JSON): ' + JSON.stringify(meta) }, ...imgs] }); } chunk = []; imgs = []; cnt = 0; };
+      for (const b of blocks) {
+        const items = await pyImages(`check.block_images_b64(${JSON.stringify(job.path)}, ${JSON.stringify(JSON.stringify(b))})`);
+        if (cnt && cnt + items.length > VIS_MAX) flush();
+        chunk.push(b); for (const it of items) { imgs.push({ type: 'text', text: `블록 ${b.n} / 이미지 ${it.name}` }, imgBlock(it.dataUrl)); cnt++; }
+      }
+      flush();
+    } else {
+      for (let i = 0; i < job.files.length; i += VIS_MAX) {
+        const content = [{ type: 'text', text: '영수증 폴더 파일들. 각 이미지 앞 텍스트가 파일명이다.' }]; const part = job.files.slice(i, i + VIS_MAX);
+        for (const f of part) for (const it of await pyImages(`check.file_image_b64(${JSON.stringify(f.path)})`)) content.push({ type: 'text', text: f.file }, imgBlock(it.dataUrl));
+        reqs.push({ job, chunk: part, content });
+      }
+    }
+  }
+  return reqs;
+}
+async function callClaudeJSON(key, model, system, content, schema) {
+  const body = { model, max_tokens: 16000, system, messages: [{ role: 'user', content }], output_config: { format: { type: 'json_schema', schema } } };
+  const hdr = { 'content-type': 'application/json', 'x-api-key': key, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' };
+  let res = await fetch('https://api.anthropic.com/v1/messages', { method: 'POST', headers: { ...hdr, 'anthropic-beta': 'server-side-fallback-2026-07-01' }, body: JSON.stringify({ ...body, fallbacks: 'default' }) });
+  if (res.status === 400 && /fallback/i.test(await res.clone().text())) res = await fetch('https://api.anthropic.com/v1/messages', { method: 'POST', headers: hdr, body: JSON.stringify(body) });
+  if (!res.ok) throw new Error(`API ${res.status}: ${(await res.text()).slice(0, 300)}`);
+  const msg = await res.json();
+  if (msg.stop_reason === 'refusal') throw new Error('모델이 응답을 거부함');
+  return { data: JSON.parse(msg.content.find(b => b.type === 'text').text), usage: msg.usage };
+}
+$('vis').addEventListener('click', async () => {
+  const key = $('key').value.trim(); if (!key) { $('st3').textContent = 'API 키를 입력하세요.'; return; }
+  try { localStorage.setItem(KEY, key); } catch (e) {}
+  $('vis').disabled = true; setPill('p3', 'warn', '사진 판독 중');
+  try {
+    if (!checkText) { $('st3').textContent = '기계 검사를 먼저 실행합니다…'; if (!await runCheck()) throw new Error('기계 검사 실패'); }
+    const meta = JSON.parse(await py.runPythonAsync(`import json; json.dumps(dict(schema=check.VISION_SCHEMA, rschema=check.RECEIPTS_SCHEMA, p_ev=check.vision_prompt('evidence'), p_rc=check.vision_prompt('receipts')))`));
+    const jobs = JSON.parse(await py.runPythonAsync(`check.vision_jobs_json()`));
+    $('st3').textContent = '페이지 이미지 만드는 중…';
+    const reqs = await visionRequests(jobs); const nimg = reqs.reduce((a, r) => a + r.content.filter(c => c.type === 'image').length, 0);
+    log(`사진 판독: 요청 ${reqs.length}건, 이미지 ${nimg}장`);
+    const { body, pill } = reportBox('증빙 사진 판독'); const merged = {}; let tin = 0, tout = 0, k = 0;
+    for (const r of reqs) {
+      const label = r.job.code || '영수증 폴더'; k++;
+      $('st3').textContent = `[${k}/${reqs.length}] ${label} — ${r.content.filter(c => c.type === 'image').length}장 판독 중…`;
+      try {
+        const { data, usage } = await callClaudeJSON(key, $('model').value, r.job.kind === 'evidence' ? meta.p_ev : meta.p_rc, r.content, r.job.kind === 'evidence' ? meta.schema : meta.rschema);
+        tin += usage.input_tokens; tout += usage.output_tokens;
+        if (r.job.kind === 'evidence') (merged[r.job.code] = merged[r.job.code] || { code: r.job.code, blocks: [] }).blocks.push(...(data.blocks || []));
+        else (merged.__r = merged.__r || { kind: 'receipts', files: [] }).files.push(...(data.files || []));
+      } catch (e) { log(`${label} 실패: ${e.message}`); }
+      body.innerHTML = `<p>${k}/${reqs.length} 완료 · 토큰 입력 ${tin.toLocaleString()} / 출력 ${tout.toLocaleString()}</p>`;
+    }
+    py.globals.set('RESULTS', JSON.stringify(Object.values(merged)));
+    const md = await py.runPythonAsync(`check.vision_eval_json(RESULTS)`);
+    body.innerHTML = marked.parse(md); body.parentElement.dataset.md = md; pill.className = 'pill ok'; pill.textContent = '완료';
+    setPill('p3', 'ok', '완료'); $('st3').textContent = `사진 판독 완료 — 이미지 ${nimg}장, 토큰 입력 ${tin.toLocaleString()} / 출력 ${tout.toLocaleString()}.`;
+  } catch (e) { setPill('p3', 'fail', '오류'); $('st3').textContent = '오류: ' + e.message; log(String(e)); }
+  $('vis').disabled = false;
 });
 </script>
 </body>

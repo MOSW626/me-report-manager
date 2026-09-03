@@ -28,6 +28,7 @@
 ## Claude 없이 쓰는 경로 (사무국장·임원용)
 - `검사실행.command` 더블클릭 → `tools/check.py --html` 이 돌아 `reviews/check_<일시>.html` 을 브라우저로 연다. 형식·수치 오류(합계, 통장 대조, 요일, 거래형태, 체크박스, 증빙 누락, 체크리스트)만 잡는다. 판단이 필요한 규칙(목적 문장 적정성, 수혜 대상, 사비집행 사유)은 Claude 검토가 필요.
 - 웹 3단계(AI)는 `check.run_all` → `ai_prompt(target, rules)` + `ai_context(target)` 를 그대로 Claude API 에 보낸다. 프롬프트를 바꾸려면 check.py 의 `ai_prompt` 만 고친다.
+- **증빙 사진 판독**: `python3 tools/vision.py "<폴더|묶음zip>" [--model claude-opus-5] [--codes 401,608] [--dry-run]` (환경변수 `ANTHROPIC_API_KEY` 필요) — 지출내역증빙자료 pdf/docx 에 붙은 영수증·전표·이체확인증 이미지를 pypdf/docx 미디어로 꺼내 Claude vision 에 보내고, 블록 정보(거래형태·금액·사업일·체크박스)·통장·거래명세조회서(전표 승인일·금액)와 대조해 `reviews/vision_<날짜>.md` 를 만든다. 작성중 단계면 `영수증/` 폴더 이미지(HEIC 제외)도 분류해 통장 행과 짝짓는다. 웹에서는 3단계의 "증빙 사진 판독" 버튼이 같은 일을 한다(공용 로직은 check.py 의 `vision_jobs/vision_prompt/VISION_SCHEMA/vision_eval`).
 - `python3 tools/md2html.py reviews/<보고서>.md` → 공유용 HTML. 사무국장 전달본은 `reviews/<날짜>_감사원제출자료_수정요청서_사무국장.md/.html`.
 
 ## 폴더 규약
