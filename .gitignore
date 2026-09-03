@@ -1,0 +1,13 @@
+# 실제 회계 자료·개인정보 — 절대 커밋하지 않는다
+database/
+extracted/
+reviews/
+# 세션 내부 파일
+.unlazy/
+.unlazy-hook-state.json
+PLAN.md
+GATES.md
+.claude/settings.local.json
+.DS_Store
+__pycache__/
+*.pyc

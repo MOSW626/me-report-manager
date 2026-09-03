@@ -1,0 +1,288 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ME 회계서류 검사기</title>
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Serif+KR:wght@700&family=Noto+Sans+KR:wght@400;500;700&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+:root{--bg:#F4F5F7;--paper:#FFFFFF;--ink:#1C2430;--muted:#5C6675;--line:#D9DDE3;--accent:#2F4E7A;--accent-soft:#E6ECF5;--accent-ink:#FFFFFF;
+ --fail:#A32D2D;--fail-soft:#F8E7E7;--warn:#9A6A12;--warn-soft:#F8EFDD;--ok:#2E6B4F;--ok-soft:#E3F1EA;--code:#EEF0F3;
+ --serif:"Noto Serif KR",serif;--sans:"Noto Sans KR",system-ui,sans-serif;--mono:"IBM Plex Mono",ui-monospace,monospace}
+@media (prefers-color-scheme: dark){:root:not([data-theme="light"]){--bg:#121821;--paper:#1A212C;--ink:#E4E8EE;--muted:#9AA5B4;--line:#2C3644;--accent:#8FB0E0;--accent-soft:#1F2C3F;--accent-ink:#0F1520;
+ --fail:#F08A8A;--fail-soft:#3A1F22;--warn:#E8B95C;--warn-soft:#3A2F17;--ok:#7FCBA4;--ok-soft:#17301F;--code:#232C39}}
+:root[data-theme="dark"]{--bg:#121821;--paper:#1A212C;--ink:#E4E8EE;--muted:#9AA5B4;--line:#2C3644;--accent:#8FB0E0;--accent-soft:#1F2C3F;--accent-ink:#0F1520;
+ --fail:#F08A8A;--fail-soft:#3A1F22;--warn:#E8B95C;--warn-soft:#3A2F17;--ok:#7FCBA4;--ok-soft:#17301F;--code:#232C39}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--sans);font-size:15px;line-height:1.65}
+header{border-bottom:1px solid var(--line);background:var(--paper)}
+.wrap{max-width:920px;margin:0 auto;padding:0 20px}
+header .wrap{display:flex;align-items:baseline;gap:16px;padding:18px 20px;flex-wrap:wrap}
+h1{font-family:var(--serif);font-size:22px;margin:0;letter-spacing:-.01em}
+header p{margin:0;color:var(--muted);font-size:13px}
+header a{color:var(--accent)}
+main .wrap{padding:24px 20px 80px;display:grid;gap:20px}
+section.step{background:var(--paper);border:1px solid var(--line);padding:22px 24px}
+.step h2{font-size:16px;margin:0 0 4px;display:flex;align-items:center;gap:10px}
+.step h2 .n{font-family:var(--mono);font-size:12px;color:var(--accent);background:var(--accent-soft);padding:2px 8px;border-radius:999px}
+.step .sub{color:var(--muted);font-size:13px;margin:0 0 14px;max-width:72ch}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+button,.btn{font:inherit;font-weight:500;padding:8px 16px;border:1px solid var(--accent);background:var(--accent);color:var(--accent-ink);cursor:pointer;border-radius:4px}
+button.secondary{background:transparent;color:var(--accent)}
+button:disabled{opacity:.45;cursor:not-allowed}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+input[type=file]{display:none}
+input[type=password],input[type=text],select{font:inherit;padding:7px 10px;border:1px solid var(--line);border-radius:4px;background:var(--bg);color:var(--ink)}
+.status{font-size:13px;color:var(--muted);font-family:var(--mono)}
+.pill{font-size:12px;padding:2px 9px;border-radius:999px;border:1px solid var(--line);color:var(--muted)}
+.pill.ok{color:var(--ok);background:var(--ok-soft);border-color:transparent}.pill.fail{color:var(--fail);background:var(--fail-soft);border-color:transparent}.pill.warn{color:var(--warn);background:var(--warn-soft);border-color:transparent}
+table.inv{border-collapse:collapse;font-size:13px;margin-top:12px;width:100%}
+table.inv td,table.inv th{border-bottom:1px solid var(--line);padding:5px 8px;text-align:left;font-variant-numeric:tabular-nums}
+table.inv th{color:var(--muted);font-weight:500}
+.log{font-family:var(--mono);font-size:12px;background:var(--code);padding:10px 12px;max-height:160px;overflow:auto;white-space:pre-wrap;margin-top:12px;border-radius:4px}
+iframe.result{width:100%;height:70vh;border:1px solid var(--line);margin-top:14px;background:#fff}
+.md{margin-top:14px;padding:18px 22px;border:1px solid var(--line);background:var(--bg);max-width:none}
+.md h1,.md h2,.md h3{font-family:var(--serif)}.md h1{font-size:20px}.md h2{font-size:17px;margin-top:28px;border-top:1px solid var(--line);padding-top:10px}.md h3{font-size:15px}
+.md table{border-collapse:collapse;font-size:13px}.md th,.md td{border:1px solid var(--line);padding:5px 8px;vertical-align:top}.md th{background:var(--accent-soft)}
+.md code{font-family:var(--mono);font-size:.86em;background:var(--code);padding:1px 5px;border-radius:3px}.md p,.md li{max-width:80ch}
+.note{font-size:13px;color:var(--muted);background:var(--accent-soft);padding:8px 12px;border-left:3px solid var(--accent);margin:10px 0}
+.hidden{display:none}
+</style>
+</head>
+<body>
+<header><div class="wrap">
+  <h1>ME 회계서류 검사기</h1>
+  <p>기계공학과 학생회 · 감사원 제출 자료를 브라우저 안에서 검사합니다. 파일은 서버로 전송되지 않습니다. <a href="https://github.com/MOSW626/me-report-manager">규칙·코드 보기</a></p>
+</div></header>
+
+<main><div class="wrap">
+
+<section class="step" id="s1">
+  <h2><span class="n">1</span>파일 올리기 <span class="pill" id="p1">대기</span></h2>
+  <p class="sub">감사원 제출 폴더(예: <code>2026 상반기 감사원 제출 자료(작성중)</code>)를 통째로 고르세요. 하위 폴더의 지출내역증빙자료·영수증까지 함께 읽습니다. 하반기 예산안 폴더를 하나 더 고르면 이월금까지 대조합니다.</p>
+  <div class="row">
+    <label class="btn" for="dir">폴더 선택</label><input id="dir" type="file" webkitdirectory multiple>
+    <label class="btn secondary" for="files" style="border:1px solid var(--accent)">파일 추가</label><input id="files" type="file" multiple>
+    <button class="secondary" id="clear">비우기</button>
+    <span class="status" id="invcount"></span>
+  </div>
+  <table class="inv hidden" id="inv"></table>
+</section>
+
+<section class="step" id="s2">
+  <h2><span class="n">2</span>기계 검사 실행 <span class="pill" id="p2">대기</span></h2>
+  <p class="sub">합계 수식, 예산↔결산 대응, 통장거래내역↔거래명세조회서 대조, 자료 블록별 요일·거래형태·체크박스·통장 누락, 이체확인증 금액, 체크리스트 공란을 확인합니다. <code>[A-xx]</code>는 <a href="https://github.com/MOSW626/me-report-manager/blob/main/rules/01_감사원_회계감사_규칙.md">감사원 규칙</a> 번호입니다.</p>
+  <div class="row">
+    <button id="run" disabled>검사 실행</button>
+    <button class="secondary" id="print" disabled>결과 인쇄 / PDF 저장</button>
+    <span class="status" id="st2">처음 실행 시 파이썬 런타임(약 10MB)을 내려받습니다.</span>
+  </div>
+  <div class="log hidden" id="log2"></div>
+  <iframe class="result hidden" id="res" title="검사 결과"></iframe>
+</section>
+
+<section class="step" id="s3">
+  <h2><span class="n">3</span>AI 심층 검토 <span class="pill">선택</span> <span class="pill" id="p3">대기</span></h2>
+  <p class="sub">규칙 문서 전체와 기계 검사 결과, 올린 파일의 텍스트를 Claude에 보내 심각도별 지적과 코드별 수정 목록을 받습니다. Anthropic API 키가 필요하며 키는 이 브라우저에만 저장됩니다. 검토 1회에 대략 몇백 원~천 원대가 듭니다.</p>
+  <div class="row">
+    <input type="password" id="key" placeholder="sk-ant-… (Anthropic API 키)" size="34" autocomplete="off">
+    <select id="ruleset"><option value="A">감사원 규칙 (회계감사 자료)</option><option value="B">총학 규칙 (예산안·결산·사업계획서·사업보고서)</option></select>
+    <select id="model"><option value="claude-sonnet-5">Sonnet 5 (기본, 빠름)</option><option value="claude-opus-5">Opus 5 (정밀)</option></select>
+    <button id="ai" disabled>AI 검토 실행</button>
+    <button class="secondary" id="forget">키 지우기</button>
+    <span class="status" id="st3"></span>
+  </div>
+  <div class="note">영수증 사진(HEIC/JPG)은 텍스트로 읽히지 않습니다. 사진 내용은 사람이 확인하세요. 결과는 검토 보조 자료이며 최종 판단은 회계 담당자가 합니다.</div>
+  <div class="row hidden" id="aitools"><button class="secondary" id="copy">마크다운 복사</button><button class="secondary" id="printai">인쇄 / PDF 저장</button></div>
+  <div class="md hidden" id="aiout"></div>
+</section>
+
+</div></main>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/marked/12.0.2/marked.min.js"></script>
+<script src="https://cdn.jsdelivr.net/pyodide/v0.26.4/full/pyodide.js"></script>
+<script>
+pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+const $ = id => document.getElementById(id);
+const files = new Map();           // path(under /work) -> File
+let py = null, checkText = '', contextText = '';
+const setPill = (id, cls, txt) => { const e = $(id); e.className = 'pill ' + (cls || ''); e.textContent = txt; };
+const log = (msg) => { const l = $('log2'); l.classList.remove('hidden'); l.textContent += msg + '\n'; l.scrollTop = l.scrollHeight; };
+
+// ---------- 1. 파일 ----------
+function addFiles(list, keepRoot) {
+  for (const f of list) {
+    let rel = f.webkitRelativePath || f.name;
+    if (!f.webkitRelativePath) rel = '_files/' + f.name;
+    if (rel.split('/').pop().startsWith('.') || rel.includes('/~$')) continue;
+    files.set(rel, f);
+  }
+  renderInv();
+}
+function renderInv() {
+  const inv = $('inv'); const rows = {};
+  for (const p of files.keys()) { const seg = p.split('/'); const root = seg[0]; const ext = (seg.at(-1).split('.').pop() || '').toLowerCase(); rows[root] = rows[root] || {}; rows[root][ext] = (rows[root][ext] || 0) + 1; }
+  inv.innerHTML = '<tr><th>폴더</th><th>파일 구성</th></tr>' + Object.entries(rows).map(([r, e]) => `<tr><td>${r}</td><td>${Object.entries(e).map(([k, v]) => `${k} ${v}`).join(' · ')}</td></tr>`).join('');
+  inv.classList.toggle('hidden', files.size === 0);
+  $('invcount').textContent = files.size ? `${files.size}개 파일` : '';
+  setPill('p1', files.size ? 'ok' : '', files.size ? '준비됨' : '대기');
+  $('run').disabled = files.size === 0; $('ai').disabled = files.size === 0;
+}
+$('dir').addEventListener('change', e => addFiles(e.target.files, true));
+$('files').addEventListener('change', e => addFiles(e.target.files, false));
+$('clear').addEventListener('click', () => { files.clear(); renderInv(); });
+
+// ---------- PDF → 텍스트 (pdf.js) : check.py 의 <pdf>.txt 사이드카 ----------
+async function pdfToText(buf) {
+  const pdf = await pdfjsLib.getDocument({ data: buf }).promise; const out = [];
+  for (let i = 1; i <= pdf.numPages; i++) {
+    const tc = await (await pdf.getPage(i)).getTextContent(); const rows = new Map();
+    for (const it of tc.items) { if (!it.str) continue; const y = Math.round(it.transform[5] / 2) * 2; if (!rows.has(y)) rows.set(y, []); rows.get(y).push({ x: it.transform[4], w: it.width, s: it.str }); }
+    for (const y of [...rows.keys()].sort((a, b) => b - a)) {
+      const its = rows.get(y).sort((a, b) => a.x - b.x); let line = '';
+      for (let k = 0; k < its.length; k++) { if (k > 0) { const gap = its[k].x - (its[k - 1].x + its[k - 1].w); line += gap > 1.5 ? ' ' : ''; } line += its[k].s; }
+      out.push(line);
+    }
+    out.push('');
+  }
+  return out.join('\n');
+}
+
+// ---------- 2. Pyodide ----------
+async function ensurePy() {
+  if (py) return py;
+  $('st2').textContent = '파이썬 런타임 불러오는 중…'; log('pyodide 로드');
+  py = await loadPyodide({ indexURL: 'https://cdn.jsdelivr.net/pyodide/v0.26.4/full/' });
+  log('패키지 설치 (openpyxl, lxml, python-docx)');
+  await py.loadPackage(['openpyxl', 'lxml', 'micropip']);
+  await py.runPythonAsync(`import micropip\nawait micropip.install('python-docx')`);
+  py.FS.mkdirTree('/app/tools');
+  for (const f of ['check.py', 'extract.py']) py.FS.writeFile('/app/tools/' + f, await (await fetch('tools/' + f, { cache: 'no-store' })).text());
+  log('준비 완료');
+  return py;
+}
+async function stageFiles() {
+  try { py.FS.rmdir; py.runPython(`import shutil, os\nshutil.rmtree('/work', ignore_errors=True); os.makedirs('/work')`); } catch (e) {}
+  let n = 0;
+  for (const [rel, f] of files) {
+    const dir = '/work/' + rel.split('/').slice(0, -1).join('/');
+    py.FS.mkdirTree(dir);
+    const buf = new Uint8Array(await f.arrayBuffer());
+    py.FS.writeFile('/work/' + rel, buf);
+    if (rel.toLowerCase().endsWith('.pdf') && !rel.includes('/영수증/')) {
+      try { py.FS.writeFile('/work/' + rel + '.txt', await pdfToText(buf.slice())); } catch (e) { log('pdf 텍스트 추출 실패: ' + rel + ' ' + e); }
+    }
+    n++;
+  }
+  log(`파일 ${n}개 적재`);
+}
+function pickFolders() {
+  const roots = [...new Set([...files.keys()].map(p => p.split('/')[0]))];
+  const has = (r, re) => [...files.keys()].some(p => p.startsWith(r + '/') && re.test(p.slice(r.length + 1)));
+  const main = roots.find(r => has(r, /^2_.*\.xlsx$/i)) || roots.find(r => has(r, /^1_.*\.xlsx$/i)) || roots[0];
+  const h2 = roots.find(r => r !== main && has(r, /예산안-.*\.xlsx$/));
+  return { main: '/work/' + main, h2: h2 ? '/work/' + h2 : null };
+}
+$('run').addEventListener('click', async () => {
+  $('run').disabled = true; setPill('p2', 'warn', '실행 중'); $('log2').textContent = '';
+  try {
+    await ensurePy(); await stageFiles();
+    const { main, h2 } = pickFolders(); log('검사 폴더: ' + main + (h2 ? ' / 하반기 예산안: ' + h2 : ''));
+    py.globals.set('MAIN', main); py.globals.set('H2', h2);
+    const out = await py.runPythonAsync(`
+import sys, io, contextlib, importlib, json
+sys.path.insert(0, '/app/tools')
+import check; importlib.reload(check); check.FAILS.clear()
+sys.argv = ['check.py', MAIN] + (['--budget-h2', H2] if H2 else [])
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    try: check.main()
+    except Exception as e: print('[SKIP] 치명적 예외:', e)
+text = buf.getvalue()
+json.dumps({'text': text, 'html': check.to_html(text, '기계 검산 결과 — ' + MAIN.split('/')[-1]), 'fails': len(check.FAILS)})`);
+    const r = JSON.parse(out); checkText = r.text;
+    $('res').srcdoc = r.html; $('res').classList.remove('hidden'); $('print').disabled = false;
+    setPill('p2', r.fails ? 'fail' : 'ok', r.fails ? `FAIL ${r.fails}건` : '문제 없음');
+    $('st2').textContent = `완료 — 붉은 [FAIL] 줄 아래 들여쓴 항목이 고칠 곳입니다.`;
+  } catch (e) { setPill('p2', 'fail', '오류'); $('st2').textContent = '실행 오류: ' + e; log(String(e)); }
+  $('run').disabled = false;
+});
+$('print').addEventListener('click', () => $('res').contentWindow.print());
+
+// ---------- 3. Claude API ----------
+const KEY = 'me-report-manager.anthropic-key';
+try { $('key').value = localStorage.getItem(KEY) || ''; } catch (e) {}
+$('forget').addEventListener('click', () => { $('key').value = ''; try { localStorage.removeItem(KEY); } catch (e) {} $('st3').textContent = '키를 지웠습니다.'; });
+async function buildContext() {
+  await ensurePy(); if (!checkText) await stageFiles();
+  const { main } = pickFolders(); py.globals.set('MAIN', main);
+  return await py.runPythonAsync(`
+import os, sys
+sys.path.insert(0, '/app/tools')
+import extract
+parts, imgs = [], []
+for root, _, fs in os.walk('/work'):
+    for f in sorted(fs):
+        p = os.path.join(root, f); rel = p[len('/work/'):]; ext = os.path.splitext(f)[1].lower()
+        if ext in extract.IMG: imgs.append(rel); continue
+        if f.endswith('.pdf.txt'): continue
+        try:
+            if ext == '.pdf':
+                if os.path.exists(p + '.txt'): parts.append(f'\\n===== {rel} =====\\n' + open(p + '.txt', encoding='utf-8').read())
+            elif ext in extract.HANDLERS and ext != '.pptx':
+                parts.append(f'\\n===== {rel} =====\\n' + extract.HANDLERS[ext](p))
+        except Exception as e:
+            parts.append(f'\\n===== {rel} ===== [추출 실패: {e}]')
+ctx = ''.join(parts)
+if len(ctx) > 250000: ctx = ctx[:250000] + '\\n\\n[…길이 제한으로 잘림…]'
+'===== 이미지(영수증 등, 내용 미판독) 목록 =====\\n' + '\\n'.join(imgs) + '\\n' + ctx`);
+}
+$('ai').addEventListener('click', async () => {
+  const key = $('key').value.trim(); if (!key) { $('st3').textContent = 'API 키를 입력하세요.'; return; }
+  try { localStorage.setItem(KEY, key); } catch (e) {}
+  $('ai').disabled = true; setPill('p3', 'warn', '실행 중'); $('aiout').classList.remove('hidden'); $('aiout').textContent = '';
+  try {
+    $('st3').textContent = '규칙 문서와 자료 텍스트 준비 중…';
+    const rs = $('ruleset').value;
+    const rules = await (await fetch(rs === 'A' ? 'rules/01_감사원_회계감사_규칙.md' : 'rules/02_총학_예산결산_규칙.md', { cache: 'no-store' })).text();
+    contextText = await buildContext();
+    const system = `당신은 KAIST 기계공학과 학생회의 회계서류 검토관이다. 아래 규칙 문서의 모든 규칙을 하나씩 제출 자료에 대조해 지적한다.
+출력(마크다운, 한국어):
+# <대상> 검토 보고서
+## 요약 — 표: 제출 불가/반려 직결 N, 감점·수정요구 N, 권고 N, 확인불가 N. 그리고 "지금 보내면 어떻게 되나" 두세 문장.
+## 심각도 1: 제출 전 반드시 수정 / ## 심각도 2: 감점·수정요구 / ## 심각도 3: 권고
+  각 지적: - **[규칙ID] 제목** — 위치: \`파일 / 시트!셀 또는 코드 자료N\` — 사실 — 근거(규칙 요지) — 수정안
+## 코드별·자료별 수정 목록 — 감사원 자료라면 ## 코드 / ### 자료N / - 한 줄 지적 [규칙ID] 형식으로 빠짐없이.
+## 확인 필요 — 텍스트로 판단 못 한 것과 확인 방법
+## 규칙별 판정표 — 위반·확인불가 규칙만 (ID, 판정, 한 줄)
+원칙: 규칙 ID 없는 지적은 만들지 않는다(규칙에 없으면 [관행] 표기). 숫자는 셀 좌표·행·블록 번호와 함께 쓴다. 기계 검사 결과의 [FAIL]은 원본 텍스트에서 재확인해 원인을 특정한다. 추측하지 말고 판단 못 하면 확인불가로 둔다. 요일은 실제 달력으로 계산한다.
+
+===== 규칙 문서 =====
+${rules}`;
+    const user = `===== 기계 검사 결과 (tools/check.py) =====\n${checkText || '(기계 검사를 실행하지 않음)'}\n\n===== 제출 자료 텍스트 =====\n${contextText}`;
+    $('st3').textContent = 'Claude 응답 수신 중… (1~3분)';
+    const res = await fetch('https://api.anthropic.com/v1/messages', { method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': key, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' },
+      body: JSON.stringify({ model: $('model').value, max_tokens: 16000, stream: true, system: [{ type: 'text', text: system, cache_control: { type: 'ephemeral' } }], messages: [{ role: 'user', content: user }] }) });
+    if (!res.ok) throw new Error(`API ${res.status}: ${await res.text()}`);
+    const reader = res.body.getReader(); const dec = new TextDecoder(); let md = '', carry = '';
+    while (true) {
+      const { value, done } = await reader.read(); if (done) break;
+      carry += dec.decode(value, { stream: true }); const lines = carry.split('\n'); carry = lines.pop();
+      for (const ln of lines) {
+        if (!ln.startsWith('data: ')) continue; let ev; try { ev = JSON.parse(ln.slice(6)); } catch (e) { continue; }
+        if (ev.type === 'content_block_delta' && ev.delta && ev.delta.text) { md += ev.delta.text; $('aiout').innerHTML = marked.parse(md); }
+        if (ev.type === 'error') throw new Error(JSON.stringify(ev.error));
+      }
+    }
+    $('aiout').dataset.md = md; $('aitools').classList.remove('hidden');
+    setPill('p3', 'ok', '완료'); $('st3').textContent = '완료. 마크다운을 복사해 노션·카톡에 붙여 넣거나 인쇄하세요.';
+  } catch (e) { setPill('p3', 'fail', '오류'); $('st3').textContent = '오류: ' + e.message; }
+  $('ai').disabled = false;
+});
+$('copy').addEventListener('click', async () => { try { await navigator.clipboard.writeText($('aiout').dataset.md || ''); $('st3').textContent = '복사했습니다.'; } catch (e) { $('st3').textContent = '복사 실패: ' + e; } });
+$('printai').addEventListener('click', () => { const w = window.open('', '_blank'); w.document.write(`<title>AI 검토 보고서</title><style>body{font-family:'Noto Sans KR',sans-serif;max-width:860px;margin:30px auto;line-height:1.6}table{border-collapse:collapse;font-size:13px}td,th{border:1px solid #ccc;padding:4px 8px}code{background:#eee;padding:1px 4px}</style>` + $('aiout').innerHTML); w.document.close(); w.print(); });
+</script>
+</body>
+</html>
