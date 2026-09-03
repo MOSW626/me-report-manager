@@ -3,7 +3,7 @@
 [![검사 페이지](https://img.shields.io/badge/%EA%B2%80%EC%82%AC%20%ED%8E%98%EC%9D%B4%EC%A7%80-GitHub%20Pages-2F4E7A)](https://mosw626.github.io/me-report-manager/) ![규칙](https://img.shields.io/badge/%EA%B7%9C%EC%B9%99-A%2063%20%C2%B7%20B%2087-2E6B4F) ![Python](https://img.shields.io/badge/python-3.10%2B-3776AB) ![License](https://img.shields.io/badge/license-MIT-lightgrey)
 
 KAIST 기계공학과 학생회가 **총학생회 감사원 회계감사 자료**와 **학부 총학 예산안·결산·사업계획서·사업보고서**를 내기 전에 스스로 검토하기 위한 도구입니다.
-감사원·총학 매뉴얼과 2025~2026년에 실제로 받은 지적을 **규칙 문서(A-01~A-63, B-01~B-87)** 로 정리했고, 그 규칙 중 기계적으로 확인할 수 있는 것은 **프로그램이**, 판단이 필요한 것은 **Claude가** 봅니다.
+감사원·총학 매뉴얼과 2025~2026년에 실제로 받은 지적을 **규칙 문서(A-01부터 A-63, B-01부터 B-87)** 로 정리했고, 그 규칙 중 기계적으로 확인할 수 있는 것은 **프로그램이**, 판단이 필요한 것은 **Claude가** 봅니다.
 
 > **바로 써 보기:** https://mosw626.github.io/me-report-manager/ — 설치 없이 브라우저에서 파일을 올리면 검사합니다. 파일은 서버로 가지 않고 브라우저 안에서만 처리됩니다.
 
