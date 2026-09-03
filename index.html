@@ -156,8 +156,8 @@ async function ensurePy() {
   $('st2').textContent = '파이썬 런타임 불러오는 중…'; log('pyodide 로드');
   py = await loadPyodide({ indexURL: 'https://cdn.jsdelivr.net/pyodide/v0.26.4/full/' });
   log('패키지 설치 (openpyxl, lxml, python-docx)');
-  await py.loadPackage(['openpyxl', 'lxml', 'micropip']);
-  await py.runPythonAsync(`import micropip\nawait micropip.install('python-docx')`);
+  await py.loadPackage(['lxml', 'micropip']);
+  await py.runPythonAsync(`import micropip\nawait micropip.install(['openpyxl', 'python-docx'])`);
   py.FS.mkdirTree('/app/tools');
   for (const f of ['check.py', 'extract.py']) py.FS.writeFile('/app/tools/' + f, await (await fetch('tools/' + f, { cache: 'no-store' })).text());
   log('준비 완료');
