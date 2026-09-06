@@ -10,6 +10,9 @@ import openpyxl, docx  # pdfplumber 는 필요할 때만 지연 import (브라�
 import logging; logging.getLogger("pdfminer").setLevel(logging.ERROR)  # 영수증 pdf 폰트 경고 억제
 
 FAILS = []
+ERRORS = []
+SKIPS = []
+CHECK_COUNT = 0
 FINDINGS = []          # dict(target, sev, rule, code, item, msg)  — 코드별·자료별 목록과 심각도 요약의 원천
 TARGET = "공통"        # 현재 실행 중인 검사 섹션의 제출처: 감사원 | 총학 | 교차 | 공통
 DOCNO = re.compile(r"\((예산안|결산안?|사업계획서|사업보고서|심의요구|선집행예산 심의요구|추가경정예산 심의요구)-[^)]+-(\d{4})-(\d{3})\)")
@@ -26,6 +29,10 @@ def out(tag, msg):
     print(f"[{tag}] {msg}")
     if tag == "FAIL":
         FAILS.append(msg)
+    elif tag == "ERROR":
+        ERRORS.append(msg)
+    elif tag == "SKIP":
+        SKIPS.append(msg)
 
 
 def note(sev, rule, code, item, msg):
@@ -138,6 +145,17 @@ def parse_bank(ws):
                          form=(ws.cell(r, opt["거래형태"] or opt["결제"]).value if (opt["거래형태"] or opt["결제"]) else None),
                          receipt=(str(ws.cell(r, opt["영수증"]).value).strip().upper() if opt["영수증"] and ws.cell(r, opt["영수증"]).value is not None else None)))
     return rows
+
+
+def validate_amount_cache(wsv, wsf, columns):
+    """An unevaluated formula must never be interpreted as a zero amount."""
+    for row in wsf.iter_rows():
+        for c in row:
+            if c.column not in columns:
+                continue
+            value = wsv[c.coordinate]
+            if value.data_type == "e" or (c.data_type == "f" and num(value.value) is None):
+                raise ValueError(f"{wsf.title}!{c.coordinate}: 금액 수식 계산값 없음 또는 오류 — Excel에서 재계산 후 저장 필요")
 
 
 def pdf_row(line):
@@ -281,12 +299,27 @@ def unzip_all(path):
     d = tempfile.mkdtemp(prefix="check_bundle_")
     with zipfile.ZipFile(path) as z:
         for i in z.infolist():
-            n = zip_name(i)
+            n = zip_name(i).replace("\\", "/")
             if i.is_dir() or "__MACOSX" in n or os.path.basename(n).startswith("."):
                 continue
-            out_ = os.path.join(d, n); os.makedirs(os.path.dirname(out_), exist_ok=True)
-            open(out_, "wb").write(z.read(i))
+            _extract_member(z, i, d)
     return d
+
+
+def _extract_member(z, info, directory):
+    """Keep archive directories; reject traversal, links, and duplicate destinations."""
+    import ntpath, stat
+    name = zip_name(info).replace("\\", "/")
+    if (not name or name.startswith("/") or ntpath.splitdrive(name)[0]
+            or ".." in name.split("/") or stat.S_ISLNK(info.external_attr >> 16)):
+        raise ValueError(f"안전하지 않은 ZIP 경로: {name}")
+    destination = os.path.abspath(os.path.join(directory, name))
+    if os.path.commonpath([os.path.abspath(directory), destination]) != os.path.abspath(directory):
+        raise ValueError(f"안전하지 않은 ZIP 경로: {name}")
+    os.makedirs(os.path.dirname(destination), exist_ok=True)
+    with open(destination, "xb") as stream:
+        stream.write(z.read(info))
+    return destination
 
 
 def unzip_members(path):
@@ -297,10 +330,10 @@ def unzip_members(path):
             return []  # 묶음 zip 은 unzip_all 담당
         d, out_ = tempfile.mkdtemp(prefix="check_"), []
         for i in infos:
-            n = zip_name(i).split("/")[-1]
+            n = zip_name(i).replace("\\", "/").split("/")[-1]
             if "__MACOSX" in i.filename or n.startswith(".") or not n.lower().endswith((".pdf", ".docx", ".jpg", ".jpeg", ".png", ".heic")):
                 continue
-            open(os.path.join(d, n), "wb").write(z.read(i)); out_.append(os.path.join(d, n))
+            out_.append(_extract_member(z, i, d))
     return out_
 
 
@@ -332,9 +365,13 @@ def discover(roots, force=None):
                 for ws in wbv:
                     p = parse_budget(ws, wbf[ws.title], f)
                     if p and p["items"]:
+                        validate_amount_cache(ws, wbf[ws.title], {p["cc"] + 1, p["cc"] + 2})
                         inv["actual" if p["is_actual"] else "budget"].append(p)
                         got = True
                     elif find_header(ws, "통장거래일", "잔액"):
+                        h = find_header(ws, "수입", "지출", "잔액")
+                        if h:
+                            validate_amount_cache(ws, wbf[ws.title], set(h[1].values()))
                         rows = parse_bank(ws)
                         if rows:
                             inv["bank"].append(dict(file=base, path=f, sheet=ws.title, rows=rows))
@@ -451,8 +488,11 @@ def print_inventory(inv):
     print(f"  {'영수증 파일':<14} {len(inv['receipt_file']) + len(inv['receipt_img']):>3}개  (pdf {len(inv['receipt_file'])}, 이미지 {len(inv['receipt_img'])})")
     if inv["other"]:
         print(f"  {'미인식':<14} {len(inv['other']):>3}개  " + "; ".join(os.path.basename(x) for x in inv["other"][:8]))
+        for path in inv["other"]:
+            if path.lower().endswith((".xlsx", ".docx", ".pdf")):
+                out("SKIP", f"문서 형식 미인식: {os.path.basename(path)}")
     for e in inv["errors"]:
-        print(f"  [읽기 실패] {e}")
+        out("ERROR", f"읽기 실패: {e}")
     print(f"  제출처 판정: {', '.join(inv['targets']) or '판별 불가'}  (감사원 = A 규칙 / 총학 = B 규칙. --target 감사원|총학 으로 강제 가능)")
     if "감사원" in inv["targets"]:
         missing = [l for k, l in [("actual", "예결산안(2_회계감사자료)"), ("bank", "통장거래내역 시트"), ("bank_pdf", "거래명세조회서 pdf"), ("evidence", "지출내역증빙자료 docx")] if not [x for x in inv[k] if x.get("target") == "감사원"]]
@@ -958,17 +998,36 @@ def check_plan_vs_budget(plan, budget, kind):
 
 def check_cross_actuals(a, b):
     """[교차] 감사원 예결산안 vs 총학 결산 — 같은 양식·같은 수치여야 함 (B-70)."""
-    ai = {it["code"]: it for it in a["items"]}; bi = {it["code"]: it for it in b["items"]}
     bad = []
-    for c in sorted(set(ai) | set(bi), key=lambda c: (len(c), c)):
+
+    def label(key):
+        kind, fund, code = key
+        fund_name = FUNDS[fund] if isinstance(fund, int) and 0 <= fund < len(FUNDS) else str(fund)
+        return f"{kind} / {fund_name} / 코드 {code}"
+
+    def index(p, source):
+        grouped = defaultdict(list)
+        for it in p["items"]:
+            grouped[(it["kind"], it["fund"], it["code"])].append(it)
+        for key, items in grouped.items():
+            if len(items) > 1:
+                rows = ", ".join(str(it["row"]) for it in items)
+                bad.append(note(1, "B-70", "교차", label(key), f"{source} {p['file']} / {p['name']} 동일 항목 중복 ({rows}행) — 금액 대조 불가, 항목 구분 확인"))
+        return grouped
+
+    ai, bi = index(a, "감사원본"), index(b, "총학본")
+    for c in sorted(set(ai) | set(bi), key=lambda key: (str(key[0]), str(key[1]), len(key[2]), key[2])):
         if c not in ai or c not in bi:
-            bad.append(note(1, "B-70", "교차", f"코드 {c}", f"{'감사원본에만' if c in ai else '총학본에만'} 있음"))
+            bad.append(note(1, "B-70", "교차", label(c), f"{'감사원본에만' if c in ai else '총학본에만'} 있음"))
             continue
+        if len(ai[c]) != 1 or len(bi[c]) != 1:
+            continue
+        ait, bit = ai[c][0], bi[c][0]
         for i, lab in ((0, "예산"), (1, "결산")):
-            if abs((ai[c]["vals"][i] or 0) - (bi[c]["vals"][i] or 0)) > 0.5:
-                bad.append(note(1, "B-70", "교차", f"코드 {c}", f"{lab} 불일치: 감사원 {cell(a, ai[c]['row'], i)}={ai[c]['vals'][i]} vs 총학 {cell(b, bi[c]['row'], i)}={bi[c]['vals'][i]}"))
-        if ai[c]["name"] != bi[c]["name"]:
-            bad.append(note(2, "B-70", "교차", f"코드 {c}", f"항목명 다름: 감사원 '{ai[c]['name']}' vs 총학 '{bi[c]['name']}'"))
+            if abs((ait["vals"][i] or 0) - (bit["vals"][i] or 0)) > 0.5:
+                bad.append(note(1, "B-70", "교차", label(c), f"{lab} 불일치: 감사원 {cell(a, ait['row'], i)}={ait['vals'][i]} vs 총학 {cell(b, bit['row'], i)}={bit['vals'][i]}"))
+        if ait["name"] != bit["name"]:
+            bad.append(note(2, "B-70", "교차", label(c), f"항목명 다름: 감사원 '{ait['name']}' vs 총학 '{bit['name']}'"))
     out("FAIL" if bad else "OK", f"감사원 예결산안({a['file']}) vs 총학 결산({b['file']}) 항목 {len(set(ai)|set(bi))}개: 불일치 {len(bad)}건 [B-70]" + "".join("\n       " + x for x in bad))
 
 
@@ -988,13 +1047,14 @@ def check_summary(act, bank):
 
 # ---------------------------------------------------------------- 실행·출력
 def run(title, fn, *a):
-    global TARGET
+    global TARGET, CHECK_COUNT
+    CHECK_COUNT += 1
     TARGET = "감사원" if title.startswith("[감사원]") else "총학" if title.startswith("[총학]") else "교차" if title.startswith("[교차]") else "공통"
     print(f"\n=== {title} ===")
     try:
         return fn(*a)
     except Exception as e:
-        out("SKIP", f"{title}: 예외 {type(e).__name__}: {e} @ {traceback.extract_tb(e.__traceback__)[-1].lineno}행")
+        out("ERROR", f"{title}: 예외 {type(e).__name__}: {e} @ {traceback.extract_tb(e.__traceback__)[-1].lineno}행")
 
 
 def print_findings():
@@ -1036,8 +1096,11 @@ def main():
             else:
                 args = [a for a in args if a != sys.argv[i + 1]]
     roots = [a for a in args if os.path.exists(a)]
+    for path in args:
+        if not os.path.exists(path):
+            out("ERROR", f"입력 경로 없음: {path}")
     if not roots:
-        print("[SKIP] 검사할 폴더/파일이 없음"); print("CHECK COMPLETE"); return
+        out("SKIP", "검사할 폴더/파일이 없음"); print("CHECK COMPLETE"); return
     global INV
     inv = discover(roots, force); INV = inv
     print_inventory(inv)
@@ -1104,6 +1167,8 @@ def main():
         run("[교차] 감사원 예결산안 vs 총학 결산 동일성", check_cross_actuals, act, s_act[0])
     if not inv["targets"]:
         out("SKIP", "감사원/총학 어느 쪽 자료도 인식하지 못함 — 파일을 확인하세요")
+    elif CHECK_COUNT == 0:
+        out("SKIP", "자료는 인식했으나 실행 가능한 기계 검사가 없음")
     print_findings()
     print(f"\n총 FAIL {len(FAILS)}건 / 지적 {len(FINDINGS)}건")
     print("CHECK COMPLETE")
@@ -1116,17 +1181,28 @@ INV = None  # 마지막 discover 결과 (브라우저에서 run_all 뒤 ai_conte
 def run_all(roots, force=None):
     """main() 을 실행해 텍스트를 잡고, HTML·제출처·지적 목록을 함께 돌려준다 (브라우저용)."""
     import io, contextlib, json
-    global INV
-    FAILS.clear(); FINDINGS.clear()
+    global INV, TARGET, CHECK_COUNT
+    FAILS.clear(); FINDINGS.clear(); ERRORS.clear(); SKIPS.clear()
+    INV = None; TARGET = "공통"; CHECK_COUNT = 0
+    previous_argv = sys.argv
     sys.argv = ["check.py"] + list(roots) + (["--target", force] if force else [])
     buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
-        try:
-            main()
-        except Exception as e:
-            print(f"[SKIP] 치명적 예외: {e}"); traceback.print_exc(file=sys.stdout); print("CHECK COMPLETE")
+    try:
+        with contextlib.redirect_stdout(buf):
+            try:
+                main()
+            except Exception as e:
+                out("ERROR", f"치명적 예외: {type(e).__name__}: {e}")
+                traceback.print_exc(file=sys.stdout)
+    finally:
+        sys.argv = previous_argv
     text = buf.getvalue()
-    return json.dumps(dict(text=text, html=to_html(text, "기계 검산 결과"), targets=(INV or {}).get("targets", []),
+    targets = (INV or {}).get("targets", [])
+    status = ("error" if ERRORS else "unrecognized" if not targets else "incomplete" if SKIPS
+              else "issues" if FAILS or FINDINGS else "checked")
+    return json.dumps(dict(text=text, html=to_html(text, "기계 검산 결과"), targets=targets,
+                           status=status, errors=ERRORS, skips=SKIPS, fail_count=len(FAILS),
+                           error_count=len(ERRORS), skip_count=len(SKIPS),
                            must=len([f for f in FINDINGS if f["sev"] <= 2]), findings=FINDINGS), ensure_ascii=False)
 
 
@@ -1181,7 +1257,8 @@ def ai_context(target, max_chars=260000):
     if len(ctx) > max_chars:
         ctx = ctx[:max_chars] + "\n\n[…길이 제한으로 잘림. 뒷부분 파일은 기계 검사 결과로만 판단…]"
     fj = json.dumps([f for f in FINDINGS if f["target"] in (target, "교차", "공통")], ensure_ascii=False)
-    return f"===== 기계 검사 지적 (JSON, sev 1=필수 2=감점 3=권고) =====\n{fj}\n\n===== 제출 자료 텍스트 =====\n{ctx}"
+    coverage = json.dumps(dict(errors=ERRORS, skips=SKIPS, failed_checks=FAILS), ensure_ascii=False)
+    return f"===== 검사 범위·실패·확인불가 (오류·생략은 통과가 아님) =====\n{coverage}\n\n===== 기계 검사 지적 (JSON, sev 1=필수 2=감점 3=권고) =====\n{fj}\n\n===== 제출 자료 텍스트 =====\n{ctx}"
 
 
 def ai_prompt(target, rules_text, date=None):
@@ -1208,7 +1285,8 @@ def ai_prompt(target, rules_text, date=None):
 
 # 원칙
 - 규칙 ID 없는 지적은 만들지 않는다. 규칙에 없으면 [관행] 으로 표기.
-- 숫자는 반드시 셀 좌표·행 번호·블록 번호와 함께. 입력의 "기계 검사 지적(JSON)"은 이미 검증된 사실이므로 전부 반영하되, 자료 텍스트에서 원인을 특정해 수정안을 구체화한다(예: 금액 합 불일치 → 어느 블록이 빠졌는지).
+- 숫자는 반드시 셀 좌표·행 번호·블록 번호와 함께. 입력의 "기계 검사 지적(JSON)"은 자동 검사 결과이므로 자료 텍스트·규칙과 대조한다. 근거가 일치할 때 수정안으로 반영하고, 충돌하거나 원인을 특정할 수 없으면 확인불가로 표시한다. 기계 지적만으로 누락 블록이나 위반 원인을 추정하지 않는다.
+- 검사 오류·생략·파일 미인식·입력 잘림은 정상 판정의 근거가 아니다. 해당 범위는 확인불가로 보고하고 추가로 필요한 자료나 재검사 방법을 적는다. 확인한 범위만 결론에 포함한다.
 - 추측 금지. 자료 텍스트에 없으면 확인불가로 둔다. 영수증 사진은 파일 목록만 보이므로 내용은 확인 요청으로 넘긴다.
 - 요일은 실제 달력으로 계산한다. 같은 지적이 여러 블록에 반복되면 블록마다 한 줄씩 쓴다(묶지 않는다).
 - 이름은 그대로 쓰되 학번은 쓰지 않는다.
@@ -1232,7 +1310,7 @@ def to_html(text, title):
             rows.append(f"<h4>{e[4:]}</h4>")
         elif ln.startswith("- "):
             rows.append(f"<div class='li{' must' if '★필수' in ln else ''}'>{e[2:]}</div>")
-        elif ln.startswith("[FAIL]"):
+        elif ln.startswith(("[FAIL]", "[ERROR]")):
             rows.append(f"<div class='l fail'>{e}</div>")
         elif ln.startswith("[OK]"):
             rows.append(f"<div class='l ok'>{e}</div>")
@@ -1250,7 +1328,7 @@ def to_html(text, title):
            ".sum{font-size:15px;padding:12px 14px;background:#E6ECF5;border-radius:4px}</style>")
     cnt = Counter(f["sev"] for f in FINDINGS)
     return (f"<title>{H.escape(title)}</title>{css}<div class='w'><h1>{H.escape(title)}</h1>"
-            f"<p class='sum'>필수 수정 {cnt.get(1,0)}건 · 감점 위험 {cnt.get(2,0)}건 · 권고 {cnt.get(3,0)}건 — 아래 '코드별·자료별 수정 목록'이 작업 순서표. [A-xx]/[B-xx]는 rules/ 규칙 번호</p>{''.join(rows)}</div>")
+            f"<p class='sum'>검사 오류 {len(ERRORS)}건 · 생략 {len(SKIPS)}건 · FAIL {len(FAILS)}건<br>필수 수정 {cnt.get(1,0)}건 · 감점 위험 {cnt.get(2,0)}건 · 권고 {cnt.get(3,0)}건 — 오류·생략은 통과가 아닙니다. 아래 '코드별·자료별 수정 목록'을 원본과 대조하세요. [A-xx]/[B-xx]는 rules/ 규칙 번호</p>{''.join(rows)}</div>")
 
 
 if __name__ == "__main__":
@@ -1261,7 +1339,7 @@ if __name__ == "__main__":
         try:
             main()
         except Exception as e:
-            print(f"[SKIP] 치명적 예외: {e}")
+            out("ERROR", f"치명적 예외: {type(e).__name__}: {e}")
             traceback.print_exc()
             print("CHECK COMPLETE")
     if html_out:

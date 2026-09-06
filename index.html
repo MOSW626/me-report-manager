@@ -108,12 +108,45 @@ iframe.result{width:100%;height:70vh;border:1px solid var(--line);margin-top:14p
 pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
 const $ = id => document.getElementById(id);
 const files = new Map();           // path(under /work) -> File
-let py = null, checkText = '';
+let py = null, pyReady = null, checkText = '', busy = false, targets = [];
 const setPill = (id, cls, txt) => { const e = $(id); e.className = 'pill ' + (cls || ''); e.textContent = txt; };
 const log = (msg) => { const l = $('log2'); l.classList.remove('hidden'); l.textContent += msg + '\n'; l.scrollTop = l.scrollHeight; };
+function syncControls() {
+  for (const id of ['dir', 'files', 'clear', 'run', 'ai', 'vis']) $(id).disabled = busy || (['run', 'ai', 'vis'].includes(id) && !files.size);
+}
+function invalidateResults() {
+  checkText = ''; targets = [];
+  $('res').srcdoc = ''; $('res').classList.add('hidden'); $('print').disabled = true;
+  $('aiout').replaceChildren(); $('log2').textContent = ''; $('st2').textContent = '파일이 변경되었습니다. 기계 검사를 다시 실행하세요.'; $('st3').textContent = '';
+  setPill('p2', '', '대기'); setPill('p3', '', '대기');
+}
+async function exclusive(action) {
+  if (busy || !files.size) return;
+  busy = true; syncControls();
+  try { await action(); } finally { busy = false; syncControls(); }
+}
+// Keep formatting, but never copy HTML attributes or executable elements from model output.
+function renderMarkdown(body, markdown) {
+  const parsed = new DOMParser().parseFromString(marked.parse(markdown), 'text/html');
+  const allowed = new Set('P BR HR H1 H2 H3 H4 H5 H6 UL OL LI BLOCKQUOTE PRE CODE STRONG EM DEL TABLE THEAD TBODY TR TH TD A'.split(' '));
+  const copy = node => {
+    if (node.nodeType === 3) return document.createTextNode(node.textContent);
+    const result = document.createDocumentFragment();
+    if (node.nodeType !== 1 || ['SCRIPT', 'STYLE', 'IFRAME', 'OBJECT', 'SVG', 'MATH'].includes(node.tagName)) return result;
+    const dest = allowed.has(node.tagName) ? document.createElement(node.tagName.toLowerCase()) : result;
+    if (node.tagName === 'A') {
+      try { const url = new URL(node.getAttribute('href')); if (['https:', 'http:', 'mailto:'].includes(url.protocol)) { dest.setAttribute('href', url.href); dest.setAttribute('rel', 'noopener noreferrer'); } } catch (_) {}
+    }
+    for (const child of node.childNodes) dest.appendChild(copy(child));
+    return dest;
+  };
+  body.replaceChildren(...Array.from(parsed.body.childNodes, copy));
+}
 
 // ---------- 1. 파일 ----------
 function addFiles(list, keepRoot) {
+  if (busy) return;
+  invalidateResults();
   for (const f of list) {
     let rel = f.webkitRelativePath || f.name;
     if (!f.webkitRelativePath) rel = '_files/' + f.name;
@@ -123,17 +156,18 @@ function addFiles(list, keepRoot) {
   renderInv();
 }
 function renderInv() {
-  const inv = $('inv'); const rows = {};
-  for (const p of files.keys()) { const seg = p.split('/'); const root = seg[0]; const ext = (seg.at(-1).split('.').pop() || '').toLowerCase(); rows[root] = rows[root] || {}; rows[root][ext] = (rows[root][ext] || 0) + 1; }
-  inv.innerHTML = '<tr><th>폴더</th><th>파일 구성</th></tr>' + Object.entries(rows).map(([r, e]) => `<tr><td>${r}</td><td>${Object.entries(e).map(([k, v]) => `${k} ${v}`).join(' · ')}</td></tr>`).join('');
+  const inv = $('inv'); const rows = Object.create(null);
+  for (const p of files.keys()) { const seg = p.split('/'); const root = seg[0]; const ext = (seg.at(-1).split('.').pop() || '').toLowerCase(); rows[root] = rows[root] || Object.create(null); rows[root][ext] = (rows[root][ext] || 0) + 1; }
+  inv.innerHTML = '<tr><th>폴더</th><th>파일 구성</th></tr>';
+  for (const [root, extensions] of Object.entries(rows)) { const row = inv.insertRow(); row.insertCell().textContent = root; row.insertCell().textContent = Object.entries(extensions).map(([ext, count]) => `${ext} ${count}`).join(' · '); }
   inv.classList.toggle('hidden', files.size === 0);
   $('invcount').textContent = files.size ? `${files.size}개 파일` : '';
   setPill('p1', files.size ? 'ok' : '', files.size ? '준비됨' : '대기');
-  $('run').disabled = files.size === 0; $('ai').disabled = files.size === 0; $('vis').disabled = files.size === 0;
+  syncControls();
 }
 $('dir').addEventListener('change', e => addFiles(e.target.files, true));
 $('files').addEventListener('change', e => addFiles(e.target.files, false));
-$('clear').addEventListener('click', () => { files.clear(); renderInv(); });
+$('clear').addEventListener('click', () => { if (busy) return; files.clear(); $('dir').value = ''; $('files').value = ''; invalidateResults(); renderInv(); });
 
 // ---------- PDF → 텍스트 (pdf.js) : check.py 의 <pdf>.txt 사이드카 ----------
 async function pdfToText(buf) {
@@ -155,20 +189,25 @@ async function pdfToText(buf) {
 // ---------- 2. Pyodide ----------
 async function ensurePy() {
   if (py) return py;
+  if (pyReady) return pyReady;
+  pyReady = (async () => {
   $('st2').textContent = '파이썬 런타임 불러오는 중…'; log('pyodide 로드');
-  py = await loadPyodide({ indexURL: 'https://cdn.jsdelivr.net/pyodide/v0.26.4/full/' });
+  const runtime = await loadPyodide({ indexURL: 'https://cdn.jsdelivr.net/pyodide/v0.26.4/full/' });
   log('패키지 설치 (openpyxl, lxml, python-docx, pypdf, pillow)');
-  await py.loadPackage(['lxml', 'micropip']);
-  await py.runPythonAsync(`import micropip\nawait micropip.install(['openpyxl', 'python-docx', 'pypdf', 'pillow'])`);
-  py.FS.mkdirTree('/app/tools');
-  for (const f of ['check.py', 'extract.py']) py.FS.writeFile('/app/tools/' + f, await (await fetch('tools/' + f, { cache: 'no-store' })).text());
+  await runtime.loadPackage(['lxml', 'micropip']);
+  await runtime.runPythonAsync(`import micropip\nawait micropip.install(['openpyxl', 'python-docx', 'pypdf', 'pillow'])`);
+  runtime.FS.mkdirTree('/app/tools');
+  for (const f of ['check.py', 'extract.py']) { const response = await fetch('tools/' + f, { cache: 'no-store' }); if (!response.ok) throw new Error(`검사 코드 다운로드 실패: ${f} (${response.status})`); runtime.FS.writeFile('/app/tools/' + f, await response.text()); }
   log('준비 완료');
-  return py;
+  py = runtime; return py;
+  })();
+  try { return await pyReady; } catch (e) { pyReady = null; throw e; }
 }
 async function stageFiles() {
-  try { py.FS.rmdir; py.runPython(`import shutil, os\nshutil.rmtree('/work', ignore_errors=True); os.makedirs('/work')`); } catch (e) {}
+  py.runPython(`import shutil, os\nshutil.rmtree('/work', ignore_errors=True); os.makedirs('/work')`);
   let n = 0;
   for (const [rel, f] of files) {
+    safeRelativePath(rel);
     const dir = '/work/' + rel.split('/').slice(0, -1).join('/');
     py.FS.mkdirTree(dir);
     const buf = new Uint8Array(await f.arrayBuffer());
@@ -177,27 +216,33 @@ async function stageFiles() {
   }
   log(`파일 ${n}개 적재`);
 }
+function safeRelativePath(path) {
+  if (!path || /^[\\/]|^[A-Za-z]:/.test(path) || path.includes('\\') || path.split('/').some(part => part === '..') || path.includes('\0')) throw new Error('안전하지 않은 파일 경로: ' + path);
+  return path;
+}
 // 파일 하나를 /work 에 놓는다. pdf 는 사이드카 텍스트를 만들고, zip(최종 제출 3_·5_ 또는 6종 묶음)은 <zip이름>/ 폴더에 풀어 재귀 적재 (check.py 는 그 폴더가 있으면 zip 을 다시 풀지 않는다)
 async function stageOne(rel, buf) {
   let n = 1;
   if (rel.toLowerCase().endsWith('.pdf')) {
-    try { py.FS.writeFile('/work/' + rel + '.txt', await pdfToText(buf.slice())); } catch (e) { log('pdf 텍스트 추출 실패: ' + rel + ' ' + e); }
+    try { py.FS.writeFile('/work/' + rel + '.txt', await pdfToText(buf.slice())); } catch (e) { throw new Error('PDF 텍스트 추출 실패: ' + rel + ' ' + e); }
   } else if (rel.toLowerCase().endsWith('.zip')) {
     try {
       const z = await JSZip.loadAsync(buf, { decodeFileName: b => { try { return new TextDecoder('utf-8', { fatal: true }).decode(b); } catch (e) { return new TextDecoder('euc-kr').decode(b); } } });
       const base = rel.slice(0, -4);
       for (const [name, ent] of Object.entries(z.files)) {
+        safeRelativePath(ent.unsafeOriginalName || name); safeRelativePath(name);
         if (ent.dir || name.includes('__MACOSX') || name.split('/').pop().startsWith('.')) continue;
         const sub = base + '/' + name.normalize('NFC'); py.FS.mkdirTree('/work/' + sub.split('/').slice(0, -1).join('/'));
         const b = new Uint8Array(await ent.async('arraybuffer')); py.FS.writeFile('/work/' + sub, b);
         n += await stageOne(sub, b);
       }
       log(`zip 풀기: ${rel}`);
-    } catch (e) { log('zip 풀기 실패: ' + rel + ' ' + e); }
+    } catch (e) { throw new Error('ZIP 풀기 실패: ' + rel + ' ' + e); }
   }
   return n;
 }
 async function runCheck() {
+  checkText = ''; targets = []; $('print').disabled = true; $('res').classList.add('hidden');
   $('run').disabled = true; setPill('p2', 'warn', '실행 중'); $('log2').textContent = '';
   try {
     await ensurePy(); await stageFiles();
@@ -207,16 +252,18 @@ import sys, importlib
 sys.path.insert(0, '/app/tools')
 import check; importlib.reload(check)
 check.run_all(['/work'])`);
-    const r = JSON.parse(out); checkText = r.text; targets = r.targets || [];
+    const r = JSON.parse(out); targets = r.targets || [];
     $('res').srcdoc = r.html; $('res').classList.remove('hidden'); $('print').disabled = false;
-    setPill('p2', r.must ? 'fail' : 'ok', r.must ? `필수·감점 ${r.must}건` : '문제 없음');
-    $('st2').textContent = `완료 — 제출처 판정: ${targets.join(', ') || '판별 불가'}. 결과 끝의 '코드별·자료별 수정 목록'이 작업 순서표입니다.`;
-    return true;
+    const status = r.status || 'error';
+    const labels = { error: '검사 오류', unrecognized: '자료 인식 불가', incomplete: '일부 검사 미완료', issues: `확인 필요${r.must ? ` · 필수·감점 ${r.must}건` : ''}`, checked: '기계 검사 완료 · 지적 없음' };
+    setPill('p2', status === 'checked' ? 'ok' : ['error', 'unrecognized'].includes(status) ? 'fail' : 'warn', labels[status] || '검사 상태 확인 필요');
+    $('st2').textContent = `${labels[status] || '검사 상태 확인 필요'} — 제출처: ${targets.join(', ') || '판별 불가'}. 최종 판단은 담당자가 확인하세요. ${(r.errors || []).concat(r.skips || []).join(' / ')}`;
+    if (['checked', 'issues', 'incomplete'].includes(status) && targets.length) { checkText = r.text; return true; }
+    return false;
   } catch (e) { setPill('p2', 'fail', '오류'); $('st2').textContent = '실행 오류: ' + e; log(String(e)); return false; }
-  finally { $('run').disabled = false; }
+  finally { syncControls(); }
 }
-let targets = [];
-$('run').addEventListener('click', runCheck);
+$('run').addEventListener('click', () => exclusive(runCheck));
 $('print').addEventListener('click', () => $('res').contentWindow.print());
 
 // ---------- 3. Claude API ----------
@@ -230,16 +277,20 @@ async function callClaude(key, model, system, user, onDelta) {
     headers: { 'content-type': 'application/json', 'x-api-key': key, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' },
     body: JSON.stringify({ model, max_tokens: 16000, stream: true, system: [{ type: 'text', text: system, cache_control: { type: 'ephemeral' } }], messages: [{ role: 'user', content: user }] }) });
   if (!res.ok) throw new Error(`API ${res.status}: ${(await res.text()).slice(0, 300)}`);
-  const reader = res.body.getReader(); const dec = new TextDecoder(); let md = '', carry = '';
+  const reader = res.body.getReader(); const dec = new TextDecoder(); let md = '', carry = '', stopped = false, stopReason = '';
   while (true) {
-    const { value, done } = await reader.read(); if (done) break;
-    carry += dec.decode(value, { stream: true }); const lines = carry.split('\n'); carry = lines.pop();
+    const { value, done } = await reader.read();
+    carry += done ? dec.decode() + '\n' : dec.decode(value, { stream: true }); const lines = carry.split('\n'); carry = lines.pop();
     for (const ln of lines) {
       if (!ln.startsWith('data: ')) continue; let ev; try { ev = JSON.parse(ln.slice(6)); } catch (e) { continue; }
       if (ev.type === 'content_block_delta' && ev.delta && ev.delta.text) { md += ev.delta.text; onDelta(md); }
       if (ev.type === 'error') throw new Error(JSON.stringify(ev.error));
+      if (ev.type === 'message_delta') stopReason = ev.delta?.stop_reason || stopReason;
+      if (ev.type === 'message_stop') stopped = true;
     }
+    if (done) break;
   }
+  if (!stopped || stopReason !== 'end_turn' || !md.trim()) throw new Error('AI 응답이 완성되지 않았습니다. 표시된 내용은 부분 응답입니다.');
   return md;
 }
 function reportBox(target) {
@@ -252,7 +303,7 @@ function reportBox(target) {
   box.querySelector('.prt').onclick = () => { const w = window.open('', '_blank'); w.document.write(`<title>${target} 수정요청서</title><style>body{font-family:'Noto Sans KR',sans-serif;max-width:860px;margin:30px auto;line-height:1.6}table{border-collapse:collapse;font-size:13px}td,th{border:1px solid #ccc;padding:4px 8px}code{background:#eee;padding:1px 4px}</style>` + body.innerHTML); w.document.close(); w.print(); };
   return { box, body, pill: box.querySelector('.pill') };
 }
-$('ai').addEventListener('click', async () => {
+$('ai').addEventListener('click', () => exclusive(async () => {
   const key = $('key').value.trim(); if (!key) { $('st3').textContent = 'API 키를 입력하세요.'; return; }
   try { localStorage.setItem(KEY, key); } catch (e) {}
   $('ai').disabled = true; setPill('p3', 'warn', '실행 중'); $('aiout').innerHTML = '';
@@ -264,18 +315,19 @@ $('ai').addEventListener('click', async () => {
     for (const tg of list) {
       const { body, pill } = reportBox(tg);
       $('st3').textContent = `[${tg}] 규칙 문서와 자료 텍스트 준비 중…`;
-      const rules = await (await fetch(RULES[tg], { cache: 'no-store' })).text();
+      const rulesResponse = await fetch(RULES[tg], { cache: 'no-store' });
+      if (!rulesResponse.ok) throw new Error('규칙 문서 다운로드 실패');
+      const rules = await rulesResponse.text();
       py.globals.set('TG', tg); py.globals.set('RULES_TXT', rules);
       const system = await py.runPythonAsync(`check.ai_prompt(TG, RULES_TXT)`);
       const user = await py.runPythonAsync(`check.ai_context(TG)`);
       $('st3').textContent = `[${tg}] Claude 응답 수신 중… (입력 약 ${Math.round((system.length + user.length) / 1000)}천 자, 1~3분)`;
-      const md = await callClaude(key, $('model').value, system, user, m => { body.innerHTML = marked.parse(m); });
+      const md = await callClaude(key, $('model').value, system, user, m => { renderMarkdown(body, m); body.parentElement.dataset.md = m; });
       body.parentElement.dataset.md = md; pill.className = 'pill ok'; pill.textContent = '완료';
     }
     setPill('p3', 'ok', '완료'); $('st3').textContent = '완료. .md 저장 또는 복사해서 사무국장에게 전달하세요.';
-  } catch (e) { setPill('p3', 'fail', '오류'); $('st3').textContent = '오류: ' + e.message; }
-  $('ai').disabled = false;
-});
+  } catch (e) { setPill('p3', 'fail', '미완료'); $('st3').textContent = '오류: ' + e.message; for (const pill of $('aiout').querySelectorAll('.pill.warn')) { pill.className = 'pill fail'; pill.textContent = '미완료 · 부분 응답'; } }
+}));
 
 // ---------- 4. 증빙 사진 판독 (Claude vision) ----------
 const VIS_MAX = 40;  // 요청당 이미지 상한 (API 한도 100)
@@ -287,12 +339,16 @@ async function shrink(blob, max = 1400) {  // 이미지 → JPEG dataURL (긴 �
 }
 const b64Blob = (b64, mt) => new Blob([Uint8Array.from(atob(b64), c => c.charCodeAt(0))], { type: mt });
 const imgBlock = (dataUrl) => ({ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: dataUrl.split(',')[1] } });
+let visionSkipped = 0;
 async function pyImages(expr) {  // python 이 꺼낸 원본 이미지 [{name, mt, b64}] → [{name, dataUrl}] (브라우저 네이티브 디코더로 축소)
   const out = [];
-  for (const im of JSON.parse(await py.runPythonAsync(expr))) { try { out.push({ name: im.name, dataUrl: await shrink(b64Blob(im.b64, im.mt)) }); } catch (e) { log('이미지 변환 실패: ' + im.name); } }
+  const images = JSON.parse(await py.runPythonAsync(expr));
+  if (!images.length) visionSkipped++;
+  for (const im of images) { try { out.push({ name: im.name, dataUrl: await shrink(b64Blob(im.b64, im.mt)) }); } catch (e) { visionSkipped++; log('이미지 변환 실패: ' + im.name); } }
   return out;
 }
 async function visionRequests(jobs) {  // 작업 → [{job, chunk, content}]
+  visionSkipped = 0;
   const reqs = [];
   for (const job of jobs) {
     if (job.kind === 'evidence') {
@@ -305,6 +361,7 @@ async function visionRequests(jobs) {  // 작업 → [{job, chunk, content}]
       const flush = () => { if (chunk.length) { const meta = chunk.map(b => ({ n: b.n, date: b.date, wd: b.wd, form: b.form, amt: b.amt, purpose: b.purpose, checks: b.checks })); reqs.push({ job, chunk: [...chunk], content: [{ type: 'text', text: '블록 목록(JSON): ' + JSON.stringify(meta) }, ...imgs] }); } chunk = []; imgs = []; cnt = 0; };
       for (const b of blocks) {
         const items = await pyImages(`check.block_images_b64(${JSON.stringify(job.path)}, ${JSON.stringify(JSON.stringify(b))})`);
+        if (items.length > VIS_MAX) throw new Error(`블록 ${b.n}의 이미지 ${items.length}장이 요청 한도 ${VIS_MAX}장을 넘습니다. 자료를 나누어 확인하세요.`);
         if (cnt && cnt + items.length > VIS_MAX) flush();
         chunk.push(b); for (const it of items) { imgs.push({ type: 'text', text: `블록 ${b.n} / 이미지 ${it.name}` }, imgBlock(it.dataUrl)); cnt++; }
       }
@@ -326,10 +383,10 @@ async function callClaudeJSON(key, model, system, content, schema) {
   if (res.status === 400 && /fallback/i.test(await res.clone().text())) res = await fetch('https://api.anthropic.com/v1/messages', { method: 'POST', headers: hdr, body: JSON.stringify(body) });
   if (!res.ok) throw new Error(`API ${res.status}: ${(await res.text()).slice(0, 300)}`);
   const msg = await res.json();
-  if (msg.stop_reason === 'refusal') throw new Error('모델이 응답을 거부함');
+  if (msg.stop_reason !== 'end_turn') throw new Error('모델 응답 미완료: ' + msg.stop_reason);
   return { data: JSON.parse(msg.content.find(b => b.type === 'text').text), usage: msg.usage };
 }
-$('vis').addEventListener('click', async () => {
+$('vis').addEventListener('click', () => exclusive(async () => {
   const key = $('key').value.trim(); if (!key) { $('st3').textContent = 'API 키를 입력하세요.'; return; }
   try { localStorage.setItem(KEY, key); } catch (e) {}
   $('vis').disabled = true; setPill('p3', 'warn', '사진 판독 중');
@@ -340,7 +397,8 @@ $('vis').addEventListener('click', async () => {
     $('st3').textContent = '페이지 이미지 만드는 중…';
     const reqs = await visionRequests(jobs); const nimg = reqs.reduce((a, r) => a + r.content.filter(c => c.type === 'image').length, 0);
     log(`사진 판독: 요청 ${reqs.length}건, 이미지 ${nimg}장`);
-    const { body, pill } = reportBox('증빙 사진 판독'); const merged = {}; let tin = 0, tout = 0, k = 0;
+    if (!reqs.length || !nimg) throw new Error('판독 가능한 증빙 이미지가 없습니다.');
+    const { body, pill } = reportBox('증빙 사진 판독'); const merged = {}; let tin = 0, tout = 0, k = 0, failed = 0;
     for (const r of reqs) {
       const label = r.job.code || '영수증 폴더'; k++;
       $('st3').textContent = `[${k}/${reqs.length}] ${label} — ${r.content.filter(c => c.type === 'image').length}장 판독 중…`;
@@ -349,16 +407,17 @@ $('vis').addEventListener('click', async () => {
         tin += usage.input_tokens; tout += usage.output_tokens;
         if (r.job.kind === 'evidence') (merged[r.job.code] = merged[r.job.code] || { code: r.job.code, blocks: [] }).blocks.push(...(data.blocks || []));
         else (merged.__r = merged.__r || { kind: 'receipts', files: [] }).files.push(...(data.files || []));
-      } catch (e) { log(`${label} 실패: ${e.message}`); }
-      body.innerHTML = `<p>${k}/${reqs.length} 완료 · 토큰 입력 ${tin.toLocaleString()} / 출력 ${tout.toLocaleString()}</p>`;
+      } catch (e) { failed++; log(`${label} 실패: ${e.message}`); }
+      body.textContent = `${k}/${reqs.length} 처리 · 실패 ${failed}건 · 토큰 입력 ${tin.toLocaleString()} / 출력 ${tout.toLocaleString()}`;
     }
+    if (failed === reqs.length) throw new Error('모든 사진 판독 요청이 실패했습니다.');
     py.globals.set('RESULTS', JSON.stringify(Object.values(merged)));
-    const md = await py.runPythonAsync(`check.vision_eval_json(RESULTS)`);
-    body.innerHTML = marked.parse(md); body.parentElement.dataset.md = md; pill.className = 'pill ok'; pill.textContent = '완료';
-    setPill('p3', 'ok', '완료'); $('st3').textContent = `사진 판독 완료 — 이미지 ${nimg}장, 토큰 입력 ${tin.toLocaleString()} / 출력 ${tout.toLocaleString()}.`;
-  } catch (e) { setPill('p3', 'fail', '오류'); $('st3').textContent = '오류: ' + e.message; log(String(e)); }
-  $('vis').disabled = false;
-});
+    const incomplete = failed || visionSkipped;
+    const md = (incomplete ? `> 일부 판독 미완료: 요청 ${reqs.length}건 중 ${failed}건 실패, 이미지 없음·변환 실패 ${visionSkipped}건. 아래 결과는 읽은 자료에 한하며, 빠진 자료는 직접 확인해야 합니다.\n\n` : '') + await py.runPythonAsync(`check.vision_eval_json(RESULTS)`);
+    renderMarkdown(body, md); body.parentElement.dataset.md = md; pill.className = 'pill ' + (incomplete ? 'warn' : 'ok'); pill.textContent = incomplete ? '일부 미완료' : '완료';
+    setPill('p3', incomplete ? 'warn' : 'ok', incomplete ? '일부 미완료' : '완료'); $('st3').textContent = `사진 판독: ${reqs.length - failed}/${reqs.length}건 성공, 이미지 없음·변환 실패 ${visionSkipped}건 — 이미지 ${nimg}장, 토큰 입력 ${tin.toLocaleString()} / 출력 ${tout.toLocaleString()}.`;
+  } catch (e) { setPill('p3', 'fail', '오류'); $('st3').textContent = '오류: ' + e.message; log(String(e)); for (const pill of $('aiout').querySelectorAll('.pill.warn')) { pill.className = 'pill fail'; pill.textContent = '미완료'; } }
+}));
 </script>
 </body>
 </html>
