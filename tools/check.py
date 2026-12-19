@@ -87,7 +87,7 @@ def parse_budget(wsv, wsf, path=""):
         return None
     hdr = [wsv.cell(hr, cc + 1).value, wsv.cell(hr, cc + 2).value]
     basis = next((c for c in range(cc + 3, min(cc + 8, wsv.max_column) + 1) if isinstance(wsv.cell(hr, c).value, str) and "근거" in wsv.cell(hr, c).value), None)
-    p = dict(items=[], subs=[], totals={}, blocks={}, hdr=hdr, cc=cc, name=wsv.title, file=os.path.basename(path), path=path, basis_col=basis)
+    p = dict(items=[], subs=[], totals={}, blocks={}, hdr=hdr, cc=cc, name=wsv.title, file=NFC(os.path.basename(path)), path=path, basis_col=basis)
     p["is_actual"] = any(isinstance(x, str) and "결산" in x for x in hdr[1:2])
     kind, fund, last_e, block, first = None, 0, "", None, True
     for r in range(1, wsv.max_row + 1):
@@ -112,7 +112,7 @@ def parse_budget(wsv, wsf, path=""):
                 last_e = str(E).strip()
             name = last_e + (f"/{F}" if F and kind == "지출" else "")
             ratio = wsv.cell(r, cc + 3).value
-            p["items"].append(dict(row=r, code=code_of(G), name=name, kind=kind, fund=fund, vals=vals, first=first,
+            p["items"].append(dict(row=r, code=code_of(G), name=name, proj=last_e, kind=kind, fund=fund, vals=vals, first=first,
                                    fund_cell=B, cls_cell=C, remark=wsv.cell(r, cc + 4).value if p["is_actual"] else None,
                                    ratio=ratio, basis=wsv.cell(r, basis).value if basis else None))
             first = False
@@ -895,7 +895,7 @@ def check_next_budget(inv, act):
     if inv["plan"]:
         plan = sorted(inv["plan"], key=lambda p: ver_no(p["file"]))[-1]
         txt = doc_text(plan["path"])
-        names = sorted({it["name"].split("/")[0] for it in main["items"] if it["kind"] == "지출"})
+        names = sorted({it["proj"] for it in main["items"] if it["kind"] == "지출"})
         miss = [x for x in names if x not in txt]
         if miss:
             note(1, "B-71", "사업계획서", plan["file"], f"예산안 사업명이 계획서에 없음: {miss}")
@@ -972,7 +972,7 @@ def check_plan_vs_budget(plan, budget, kind):
     order = []
     for it in budget["items"]:
         if it["kind"] == "지출":
-            n = it["name"].split("/")[0]
+            n = it["proj"]
             if n not in by: order.append(n)
             by[n] += (it["vals"][1] or 0)
     bad = []

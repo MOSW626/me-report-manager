@@ -1,0 +1,162 @@
+<!doctype html><html lang="ko"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>회계서류, 이렇게 냅니다</title>
+<style>
+:root{--navy:#2F4E7A;--green:#2E6B4F;--bg:#fff;--fg:#1a1a1a;--mut:#666}
+*{box-sizing:border-box}
+body{margin:0;font:16px/1.7 -apple-system,"Apple SD Gothic Neo",sans-serif;color:var(--fg);background:#eef1f5}
+.s{display:none;min-height:100vh;padding:7vh 8vw;background:var(--bg);max-width:1100px;margin:0 auto}
+.s.on{display:block}
+h1{font-size:2.6em;margin:.2em 0;color:var(--navy);line-height:1.25}
+h2{font-size:1.9em;margin:0 0 .6em;color:var(--navy);border-bottom:3px solid var(--navy);padding-bottom:.2em}
+h3{color:var(--green);margin:1.2em 0 .3em}
+li{margin:.45em 0}
+.lead{font-size:1.15em;color:var(--mut)}
+.big{font-size:1.3em;font-weight:700}
+code,.mono{font-family:ui-monospace,Menlo,monospace;background:#f2f4f7;padding:.1em .35em;border-radius:4px}
+table{border-collapse:collapse;width:100%;margin:.8em 0;font-size:.95em}
+th,td{border:1px solid #d5dae1;padding:.5em .7em;text-align:left;vertical-align:top}
+th{background:#f2f5f9;color:var(--navy)}
+.box{background:#f7f9fc;border-left:5px solid var(--navy);padding:.9em 1.1em;margin:1em 0}
+.warn{border-left-color:#B4461E;background:#fdf5f2}
+.nav{position:fixed;bottom:12px;right:16px;color:var(--mut);font-size:.85em}
+.k{color:var(--green);font-weight:700}
+</style></head><body>
+
+<section class="s on">
+<h1>회계서류,<br>이렇게 냅니다</h1>
+<p class="lead">감사원·총학 제출자료 자가검사 사이트 사용법<br>그리고 학생회가 지켜야 할 것들</p>
+<p class="mono">기계공학과 학생회</p>
+</section>
+
+<section class="s">
+<h2>왜 만들었나</h2>
+<ul>
+<li>감사 지적의 대부분은 <b>실력 문제가 아니라 확인 문제</b> — 합계 수식, 요일 오기, 체크박스 누락, 통장에 있는데 블록이 없는 건.</li>
+<li>사람이 수십 장을 눈으로 대조하면 반드시 샌다. 기계는 안 샌다.</li>
+<li>그래서 매뉴얼과 <b>실제로 받은 지적</b>을 규칙으로 정리했다 → <span class="k">감사원 A-01~63 / 총학 B-01~87</span></li>
+</ul>
+<div class="box">기계로 확인되는 건 <b>프로그램</b>이, 판단이 필요한 건 <b>AI</b>가 본다. 최종 책임은 사람이 진다.</div>
+</section>
+
+<section class="s">
+<h2>세 가지 사용법</h2>
+<table>
+<tr><th></th><th>A. 웹 페이지</th><th>B. 웹 + AI</th><th>C. Claude Code</th></tr>
+<tr><th>준비물</th><td>브라우저만</td><td>+ API 키</td><td>Claude Code 구독</td></tr>
+<tr><th>비용</th><td>없음</td><td>1회 수백~천 원대</td><td>구독 포함</td></tr>
+<tr><th>잡는 것</th><td>수치·서식 오류</td><td>+ 서술형 지적 전 항목</td><td>+ 교차 정합·보고서</td></tr>
+<tr><th>누가</th><td>제출 직전 전원</td><td>임원, 감사 직전</td><td>회장·회계</td></tr>
+</table>
+<p class="mono">https://mosw626.github.io/me-report-manager/</p>
+</section>
+
+<section class="s">
+<h2>A. 웹 페이지 — 4단계</h2>
+<ol class="big" style="line-height:2.2">
+<li>사이트 접속 (첫 로딩 10~20초)</li>
+<li><b>폴더 선택</b>으로 제출 폴더를 통째로 업로드</li>
+<li><b>검사 실행</b></li>
+<li>결과 인쇄 → PDF로 공유</li>
+</ol>
+<div class="box">파일명·폴더 구조는 <b>상관없다.</b> 시트 헤더와 내용으로 역할을 자동 판별한다.<br>
+파일은 서버로 가지 않고 브라우저 안에서만 처리된다.</div>
+</section>
+
+<section class="s">
+<h2>결과 읽는 법</h2>
+<h3>맨 위 — 인식된 파일 표</h3>
+<p>여기서 <b>빠진 역할이 있으면 파일 누락</b>이다. 검사 결과보다 이걸 먼저 본다.</p>
+<h3>가운데 — <code>[FAIL]</code> 줄</h3>
+<p>셀 좌표와 원인 추정까지 나온다. <code>[A-15]</code> 같은 건 규칙 번호.</p>
+<h3>맨 아래 — 코드별·자료별 수정 목록</h3>
+<p><b>★필수</b>가 붙은 건 안 고치면 제출 불가·감점. 이 목록이 곧 작업 지시서다.</p>
+<div class="box warn">상단 상태가 <b>"일부 검사 미완료"</b>면 <b>통과가 아니다.</b><br>
+수식 계산값이 없으면 검사를 보류한다 → Excel에서 다시 계산·저장 후 재실행.</div>
+</section>
+
+<section class="s">
+<h2>B. AI 심층 검토</h2>
+<ul>
+<li>console.anthropic.com 에서 키 발급 — <b>학생회 공용 계정 1개</b>, 사용량 한도 설정.</li>
+<li>키는 <b>이 브라우저에만</b> 저장. 공용 PC면 끝나고 <b>"키 지우기"</b>.</li>
+<li>규칙 세트는 <b>자동</b>: 감사원 자료엔 A, 총학 자료엔 B, 둘 다 있으면 각각 한 번씩.</li>
+<li>결과는 마크다운 보고서 — 그대로 사무국장에게 전달 가능.</li>
+</ul>
+<div class="box">AI가 보는 것: 목적 문장 적정성, 수혜 대상, 사비집행 사유, 상품수령확인서 명단 — <b>사람의 판단이 필요한 영역.</b></div>
+</section>
+
+<section class="s">
+<h2>언제 돌리나</h2>
+<table>
+<tr><th>시점</th><th>할 일</th></tr>
+<tr><td>집행 직후</td><td>증빙 docx 블록 작성 → 그때그때. 몰아서 쓰면 요일·거래형태가 틀어진다.</td></tr>
+<tr><td>제출 2주 전</td><td>A 검사 1회 → 수치·서식 오류 정리</td></tr>
+<tr><td>제출 1주 전</td><td>B 검사 1회 → 서술형 지적까지 반영</td></tr>
+<tr><td>제출 직전</td><td>A 재검사 → ★필수 0건 확인 후 제출</td></tr>
+</table>
+</section>
+
+<section class="s">
+<h1 style="font-size:2.2em">여기서부터는<br>도구가 대신 못 하는 것</h1>
+<p class="lead">학생회가 가져야 할 소양</p>
+</section>
+
+<section class="s">
+<h2>1. 남의 돈이다</h2>
+<ul>
+<li>학생회비는 <b>맡은 돈</b>이지 우리 돈이 아니다. 집행의 기준은 "가능한가"가 아니라 <b>"학우에게 설명 가능한가"</b>.</li>
+<li>수혜 대상이 특정 소수로 좁아지는 집행은, 규정에 걸리기 전에 먼저 스스로 걸러야 한다.</li>
+<li>사비 집행은 최후의 수단. 했다면 <b>사유서를 반드시</b> 남긴다.</li>
+</ul>
+<div class="box">감사는 우리를 의심해서 하는 게 아니라, <b>우리를 지켜주기 위해</b> 한다.</div>
+</section>
+
+<section class="s">
+<h2>2. 기록은 집행의 일부다</h2>
+<ul>
+<li>영수증·전표·이체확인증은 <b>결제한 그 자리에서</b> 찍는다. 나중에 찾는 비용이 10배다.</li>
+<li>통장 거래 1건 = 증빙 블록 1개. <b>1:1이 깨지는 순간 지적이다.</b></li>
+<li>상품수령확인서는 받은 사람이 직접 서명. 대리·복사 서명은 적발된다.</li>
+<li>"나중에 정리하지"는 없다. 반기 말의 나는 지금의 나보다 바쁘다.</li>
+</ul>
+</section>
+
+<section class="s">
+<h2>3. 마감은 신뢰다</h2>
+<ul>
+<li>서류 마감을 넘기면 감점으로 끝나지만, 반복되면 <b>학과 전체의 신용</b>이 깎인다.</li>
+<li>문서번호·제출일은 정본을 가리는 기준. 구버전은 반드시 <span class="mono">Old/</span>로 내린다.</li>
+<li>재제출본은 <b>무엇이 바뀌었는지</b>를 같이 적는다. 받는 사람이 다시 전체를 읽게 하지 않는다.</li>
+</ul>
+</section>
+
+<section class="s">
+<h2>4. 인수인계까지가 임기다</h2>
+<ul>
+<li>내가 아는 것을 <b>문서로</b> 남기지 않으면, 다음 학기 후배가 같은 지적을 또 받는다.</li>
+<li>받은 지적은 버리지 말고 <b>규칙으로 흡수</b>한다 — 그게 이 도구가 커지는 방식이다.</li>
+<li>새 매뉴얼·새 질의서가 오면 규칙 문서를 갱신한다. 한 번 맞은 건 다시 안 맞는다.</li>
+</ul>
+<div class="box">좋은 학생회의 기준: <b>내가 없어도 굴러가는가.</b></div>
+</section>
+
+<section class="s">
+<h2>정리</h2>
+<ul class="big">
+<li>제출 전 <b>사이트에서 한 번</b> — 5분이면 끝난다.</li>
+<li><b>★필수 0건</b>일 때만 제출한다.</li>
+<li>기계가 잡는 건 기계에게, <b>판단은 우리가</b>.</li>
+<li>증빙은 그 자리에서, 기록은 남기고, 지적은 규칙으로.</li>
+</ul>
+<p class="lead" style="margin-top:2em">질문 받겠습니다.</p>
+<p class="mono">https://mosw626.github.io/me-report-manager/</p>
+</section>
+
+<div class="nav"><span id="n">1</span> / <span id="t"></span> &nbsp;·&nbsp; ← → 로 이동</div>
+<script>
+const s=[...document.querySelectorAll('.s')];let i=0;t.textContent=s.length;
+const go=d=>{i=Math.max(0,Math.min(s.length-1,i+d));s.forEach((e,j)=>e.classList.toggle('on',j==i));n.textContent=i+1;scrollTo(0,0)};
+onkeydown=e=>{if(['ArrowRight',' ','PageDown'].includes(e.key))go(1);if(['ArrowLeft','PageUp'].includes(e.key))go(-1)};
+onclick=e=>go(e.clientX<innerWidth/3?-1:1);
+</script></body></html>
